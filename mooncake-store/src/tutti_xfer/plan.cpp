@@ -118,7 +118,7 @@ std::vector<int> RealClient::GetPlannedBatch(
         batch->submitted_.exchange(true))
         return results;
     auto status = executor_->Execute(batch->reads_, qps, results);
-    if (status != ErrorCode::OK) {
+    if (status == ErrorCode::OBJECT_REPLICA_BUSY) {
         batch->submitted_ = false;
     } else {
         batch->reads_.clear();
