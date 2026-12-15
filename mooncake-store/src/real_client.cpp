@@ -951,8 +951,10 @@ RealClient::~RealClient() {
     }
 }
 
-std::shared_ptr<RealClient> RealClient::create() {
+std::shared_ptr<RealClient> RealClient::create(
+    std::shared_ptr<TuttiXferExecutor> executor) {
     auto sp = std::shared_ptr<RealClient>(new RealClient());
+    sp->executor_ = std::move(executor);
     ResourceTracker::getInstance().registerInstance(sp);
     return sp;
 }
@@ -1072,6 +1074,13 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         }
     }
     // Reset the teardown latch so this instance can be torn down again.
+    if (executor_) {
+        if (!enable_ssd_offload || ssd_offload_path.empty() ||
+            !executor_->OwnsDirectory(ssd_offload_path)) {
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        enable_ssd_prefetch_ = false;
+    }
     closed_.store(false, std::memory_order_release);
 
     this->protocol = protocol;
@@ -1614,6 +1623,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         if (!ssd_offload_path.empty()) {
             file_storage_config.storage_filepath = ssd_offload_path;
         }
+        if (executor_ && file_storage_config.storage_backend_type !=
+                             StorageBackendType::kBucket) {
+            return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+        }
         file_storage_ = std::make_shared<FileStorage>(
             file_storage_config, client_, this->local_rpc_addr,
             client_->GetSsdMetricPtr());
@@ -1935,6 +1948,12 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
             return tl::unexpected(shm_rc);
         }
         return {};
+    }
+
+    if (executor_) {
+        std::unique_lock lock(direct_io_mutex_);
+        auto rc = executor_->Close();
+        if (rc != ErrorCode::OK) return tl::unexpected(rc);
     }
 
     // Drain the prefetch pool before any resource release below. Pool jobs
@@ -4751,6 +4770,12 @@ std::vector<std::shared_ptr<BufferHandle>> RealClient::batch_get_buffer(
 
 tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
     void *buffer, size_t size) {
+    if (executor_) {
+        std::shared_lock lock(direct_io_mutex_);
+        if (closed_ || !client_)
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        return executor_->Register(buffer, size);
+    }
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -4820,6 +4845,12 @@ int RealClient::register_buffer(void *buffer, size_t size) {
 
 tl::expected<void, ErrorCode> RealClient::unregister_buffer_internal(
     void *buffer) {
+    if (executor_) {
+        std::shared_lock lock(direct_io_mutex_);
+        if (closed_ || !client_)
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        return executor_->Unregister(buffer);
+    }
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -8456,6 +8487,10 @@ std::vector<int> RealClient::batch_get_into_multi_buffers(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node) {
+    if (executor_) {
+        return std::vector<int>(keys.size(),
+                                static_cast<int>(ErrorCode::NOT_SUPPORTED));
+    }
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<int64_t, ErrorCode>>>(
             [&]() {

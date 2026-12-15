@@ -27,6 +27,7 @@
 #include "nof/nof_runtime.h"
 #include "rpc_types.h"
 #include "ssd_prefetcher.h"
+#include "tutti_xfer_executor.h"
 #if defined(USE_SUNRISE)
 #include "sunrise_allocator.h"
 #endif
@@ -92,7 +93,8 @@ class RealClient : public PyClient {
     ~RealClient();
 
     // Factory to create shared instances and auto-register to ResourceTracker
-    static std::shared_ptr<RealClient> create();
+    static std::shared_ptr<RealClient> create(
+        std::shared_ptr<TuttiXferExecutor> executor = nullptr);
 
     int setup_real(
         const std::string &local_hostname, const std::string &metadata_server,
@@ -1352,6 +1354,8 @@ class RealClient : public PyClient {
         bool enable_ssd_offload);
 
     std::unique_ptr<class EmbeddedMaster> embedded_master_;
+    std::shared_ptr<TuttiXferExecutor> executor_;
+    std::shared_mutex direct_io_mutex_;
 
     struct SessionRangeReadRequest {
         std::string object_key;

@@ -550,16 +550,21 @@ class MooncakeStorePyWrapper {
 
     MooncakeStorePyWrapper() = default;
 
-    // Helper to initialize real client and register it
-    std::shared_ptr<RealClient> init_real_client() {
-        auto &resource_tracker = ResourceTracker::getInstance();
-        auto real_client = RealClient::create();
+    template <class Setup>
+    int setup_client(const std::string &mode, const std::string &path,
+                     const std::string &initiator, Setup setup) {
+        std::shared_ptr<RealClient> client;
+        {
+            py::gil_scoped_release release;
+            auto executor = TuttiXferExecutor::Create(mode, path, initiator);
+            if (!executor) return static_cast<int>(executor.error());
+            client = RealClient::create(*executor);
+            auto result = setup(*client);
+            if (!result) return static_cast<int>(result.error());
+        }
         use_dummy_client_ = false;
-        store_ = real_client;
-        real_client_ = real_client;
-        resource_tracker.registerInstance(
-            std::static_pointer_cast<PyClient>(store_));
-        return real_client;
+        store_ = real_client_ = std::move(client);
+        return 0;
     }
 
     bool is_client_initialized() const {
@@ -2473,28 +2478,28 @@ PYBIND11_MODULE(_store, m) {
                const std::string &tenant_id = "default",
                bool enable_client_http_server = false,
                int client_http_port = DEFAULT_CLIENT_HTTP_PORT,
-               bool enable_embedded_master = false) {
-                auto real_client = self.init_real_client();
+               bool enable_embedded_master = false,
+               const std::string &kv_transfer_mode = "",
+               const std::string &tutti_xfer_config_path = "",
+               const std::string &tutti_xfer_initiator = "cpu") {
                 std::shared_ptr<mooncake::TransferEngine> transfer_engine =
                     nullptr;
                 if (!engine.is_none()) {
                     transfer_engine =
                         engine.cast<std::shared_ptr<TransferEngine>>();
                 }
-                int ret;
-                {
-                    py::gil_scoped_release release;
-                    auto result = real_client->setup_internal(
-                        local_hostname, metadata_server, global_segment_size,
-                        local_buffer_size, protocol, rdma_devices,
-                        master_server_addr, transfer_engine, "", 50052,
-                        enable_ssd_offload, true, ssd_offload_path, tenant_id,
-                        enable_client_http_server, client_http_port,
-                        enable_embedded_master);
-                    ret = result.has_value() ? 0
-                                             : static_cast<int>(result.error());
-                }
-                return ret;
+                return self.setup_client(
+                    kv_transfer_mode, tutti_xfer_config_path,
+                    tutti_xfer_initiator, [&](RealClient &client) {
+                        return client.setup_internal(
+                            local_hostname, metadata_server,
+                            global_segment_size, local_buffer_size, protocol,
+                            rdma_devices, master_server_addr, transfer_engine,
+                            "", 50052, enable_ssd_offload, true,
+                            ssd_offload_path, tenant_id,
+                            enable_client_http_server, client_http_port,
+                            enable_embedded_master);
+                    });
             },
             py::arg("local_hostname"), py::arg("metadata_server"),
             py::arg("global_segment_size"), py::arg("local_buffer_size"),
@@ -2504,12 +2509,13 @@ PYBIND11_MODULE(_store, m) {
             py::arg("ssd_offload_path") = "", py::arg("tenant_id") = "default",
             py::arg("enable_client_http_server") = false,
             py::arg("client_http_port") = DEFAULT_CLIENT_HTTP_PORT,
-            py::arg("enable_embedded_master") = false)
+            py::arg("enable_embedded_master") = false,
+            py::arg("kv_transfer_mode") = "",
+            py::arg("tutti_xfer_config_path") = "",
+            py::arg("tutti_xfer_initiator") = "cpu")
         .def(
             "setup",
             [](MooncakeStorePyWrapper &self, const py::dict &config_dict) {
-                auto real_client = self.init_real_client();
-
                 // Convert py::dict to ConfigDict (all values as strings)
                 ConfigDict config;
                 for (auto item : config_dict) {
@@ -2518,14 +2524,14 @@ PYBIND11_MODULE(_store, m) {
                     config[key] = value;
                 }
 
-                int ret;
-                {
-                    py::gil_scoped_release release;
-                    auto result = real_client->setup_internal(config);
-                    ret = result.has_value() ? 0
-                                             : static_cast<int>(result.error());
-                }
-                return ret;
+                return self.setup_client(
+                    config["kv_transfer_mode"],
+                    config["tutti_xfer_config_path"],
+                    config.try_emplace("tutti_xfer_initiator", "cpu")
+                        .first->second,
+                    [&](RealClient &client) {
+                        return client.setup_internal(config);
+                    });
             },
             py::arg("config"),
             "Setup the store with a configuration dictionary.\n"
@@ -3045,8 +3051,10 @@ PYBIND11_MODULE(_store, m) {
                size_t size) {
                 // Register memory buffer for RDMA operations
                 void *buffer = reinterpret_cast<void *>(buffer_ptr);
+                auto store = self.store_;
+                if (!store) return static_cast<int>(ErrorCode::INVALID_PARAMS);
                 py::gil_scoped_release release;
-                return self.store_->register_buffer(buffer, size);
+                return store->register_buffer(buffer, size);
             },
             py::arg("buffer_ptr"), py::arg("size"),
             "Register a memory buffer for direct access operations")
@@ -3055,8 +3063,10 @@ PYBIND11_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self, uintptr_t buffer_ptr) {
                 // Unregister memory buffer
                 void *buffer = reinterpret_cast<void *>(buffer_ptr);
+                auto store = self.store_;
+                if (!store) return static_cast<int>(ErrorCode::INVALID_PARAMS);
                 py::gil_scoped_release release;
-                return self.store_->unregister_buffer(buffer);
+                return store->unregister_buffer(buffer);
             },
             py::arg("buffer_ptr"),
             "Unregister a previously registered memory "

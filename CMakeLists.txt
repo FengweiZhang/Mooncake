@@ -1,6 +1,13 @@
 cmake_minimum_required(VERSION 3.16)
 project(mooncake CXX C)
 
+option(STORE_USE_TUTTI_XFER "Enable local SSD to HBM reads via tutti-xfer" OFF)
+if(STORE_USE_TUTTI_XFER AND NOT TARGET tutti_xfer)
+  set(TUTTI_XFER_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../tutti-xfer"
+      CACHE PATH "Path to the tutti-xfer source tree")
+  add_subdirectory("${TUTTI_XFER_SOURCE_DIR}" tutti-xfer EXCLUDE_FROM_ALL)
+endif()
+
 # indicates cmake is invoked from top-level dir
 set(GLOBAL_CONFIG "true")
 

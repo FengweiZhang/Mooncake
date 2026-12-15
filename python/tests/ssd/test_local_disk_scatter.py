@@ -21,6 +21,7 @@ VALUES = [b"".join(bytes([4 * i + j]) * PAGE for j in range(4)) for i in range(4
 OFFSETS = [[(8 * i + j) * PAGE for j in (5, 1)] for i in range(4)]
 SIZES = [[2 * PAGE, 2 * PAGE] for _ in KEYS]
 GUARD = b"\xa5" * (32 * PAGE)
+XFER_CONFIG = os.getenv("TUTTI_XFER_CONFIG")
 
 
 def expected_bytes():
@@ -103,6 +104,38 @@ class LocalDiskScatter(unittest.TestCase):
                 offsets,
             )
         self.assertEqual(len(owners), 1)
+
+    def setup_direct(self, use_dict):
+        self.cuda = ctypes.CDLL("libcudart.so")
+        self.assertEqual(self.cuda.cudaSetDevice(0), 0)
+        self.config.update(
+            kv_transfer_mode="tutti_xfer_required",
+            tutti_xfer_config_path=XFER_CONFIG,
+            tutti_xfer_initiator="cpu",
+        )
+        status = (
+            self.store.setup(self.config)
+            if use_dict
+            else self.store.setup(**self.config)
+        )
+        self.assertEqual(status, 0)
+        ptr = ctypes.c_void_p()
+        self.assertEqual(self.cuda.cudaMalloc(ctypes.byref(ptr), len(GUARD)), 0)
+        self.addCleanup(self.cuda.cudaFree, ptr)
+        self.addCleanup(self.store.close)
+        self.assertEqual(self.store.register_buffer(ptr.value, len(GUARD)), 0)
+        return ptr.value
+
+    @unittest.skipUnless(XFER_CONFIG, "needs a reserved GPU and tutti-xfer")
+    def test_registration(self):
+        base = self.setup_direct(use_dict=False)
+        self.assertEqual(self.store.register_buffer(base, len(GUARD)), 0)
+        self.assertLess(self.store.register_buffer(base + PAGE, PAGE), 0)
+        self.assertEqual(self.store.unregister_buffer(base), 0)
+        self.assertLess(self.store.unregister_buffer(base), 0)
+        self.assertLess(self.store.register_buffer(base, len(GUARD) - 1), 0)
+        self.assertEqual(self.store.register_buffer(base, len(GUARD)), 0)
+        self.assertEqual(self.store.close(), 0)
 
     def test_restore(self):
         self.assertEqual(self.store.setup(**self.config), 0)

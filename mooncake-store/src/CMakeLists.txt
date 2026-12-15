@@ -132,6 +132,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     client_buffer.cpp
     aligned_client_buffer.cpp
     real_client.cpp
+    tutti_xfer/executor.cpp
     config/registered_pinned_memory_config.cpp
     registered_pinned_memory.cpp
     dummy_client.cpp
@@ -732,6 +733,12 @@ add_library(
   $<TARGET_OBJECTS:mooncake_store_master_objects>
   $<TARGET_OBJECTS:mooncake_store_client_objects>)
 target_include_directories(mooncake_store PUBLIC ${MOONCAKE_STORE_INCLUDE_DIRS})
+if(STORE_USE_TUTTI_XFER)
+  target_compile_definitions(mooncake_store_client_objects
+                             PRIVATE STORE_USE_TUTTI_XFER)
+  target_link_libraries(mooncake_store_client_objects PRIVATE tutti_xfer)
+  target_link_libraries(mooncake_store PRIVATE tutti_xfer)
+endif()
 target_link_libraries(
   mooncake_store
   PUBLIC mooncake_local_ssd
