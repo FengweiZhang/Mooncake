@@ -2260,6 +2260,12 @@ PYBIND11_MODULE(_store, m) {
         .def_readwrite("file_path", &DiskDescriptor::file_path)
         .def_readwrite("object_size", &DiskDescriptor::object_size);
 
+    py::class_<LocalDiskDescriptor>(m, "LocalDiskDescriptor")
+        .def_readonly("client_id", &LocalDiskDescriptor::client_id)
+        .def_readonly("object_size", &LocalDiskDescriptor::object_size)
+        .def_readonly("transport_endpoint",
+                      &LocalDiskDescriptor::transport_endpoint);
+
     py::class_<Replica::Descriptor>(m, "ReplicaDescriptor")
         .def_readonly("status", &Replica::Descriptor::status)
         .def("is_memory_replica",
@@ -2276,6 +2282,10 @@ PYBIND11_MODULE(_store, m) {
             static_cast<const MemoryDescriptor &(Replica::Descriptor::*)()
                             const>(&Replica::Descriptor::get_memory_descriptor),
             py::return_value_policy::reference_internal)
+        .def("get_local_disk_descriptor",
+             [](const Replica::Descriptor &replica) {
+                 return replica.get_local_disk_descriptor();
+             })
         .def(
             "get_disk_descriptor",
             static_cast<const DiskDescriptor &(Replica::Descriptor::*)() const>(
