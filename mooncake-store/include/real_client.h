@@ -131,6 +131,8 @@ class RealClient : public PyClient {
 
     int unregister_buffer(void *buffer);
 
+    std::vector<int> BatchLocalDiskStatus(const std::vector<std::string> &keys,
+                                          bool grant_lease);
     GetPlan PlanGetBatches(const std::vector<std::string> &keys,
                            const std::vector<std::vector<void *>> &buffers,
                            const std::vector<std::vector<size_t>> &sizes);

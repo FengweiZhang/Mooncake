@@ -1584,7 +1584,8 @@ BucketStorageBackend::BucketStorageBackend(
     const BucketBackendConfig& bucket_backend_config_)
     : StorageBackendInterface(file_storage_config_),
       storage_path_(file_storage_config_.storage_filepath),
-      bucket_backend_config_(bucket_backend_config_) {
+      bucket_backend_config_(bucket_backend_config_),
+      key_padding_(file_storage_config_.bucket_value_alignment) {
     // Allocate aligned buffer for O_DIRECT I/O operations
     void* buf = nullptr;
     int ret = posix_memalign(&buf, kDirectIOAlignment, kAlignedBufferSize);
@@ -1836,7 +1837,10 @@ BucketStorageBackend::AcquireReadPlan(const std::string& storage_key,
     const auto& generation = bucket->second;
     const auto end = generation->data_size;
     if (meta.offset < 0 || meta.key_size < 0 || meta.data_size <= 0 ||
-        static_cast<uint64_t>(meta.key_size) != storage_key.size() ||
+        (static_cast<uint64_t>(meta.key_size) != storage_key.size() &&
+         static_cast<uint64_t>(meta.key_size) !=
+             storage_key.size() +
+                 KeyPadding(meta.offset + storage_key.size())) ||
         static_cast<uint64_t>(meta.data_size) != expected_size ||
         meta.offset > end || meta.key_size > end - meta.offset ||
         meta.data_size > end - meta.offset - meta.key_size) {
@@ -2625,20 +2629,21 @@ BucketStorageBackend::BuildBucket(
         int64_t object_total_size = 0;
         iovs.emplace_back(
             iovec{const_cast<char*>(object.first.data()), object.first.size()});
+        const size_t padding = KeyPadding(storage_offset + object.first.size());
+        if (padding) iovs.emplace_back(iovec{key_padding_.data(), padding});
+        const int64_t field_size = object.first.size() + padding;
         for (const auto& slice : object.second) {
             object_total_size += slice.size;
             iovs.emplace_back(iovec{slice.ptr, slice.size});
         }
-        bucket->data_size += object_total_size + object.first.size();
         bucket->metadatas.emplace_back(BucketObjectMetadata{
-            storage_offset, static_cast<int64_t>(object.first.size()),
-            object_total_size});
+            storage_offset, field_size, object_total_size});
         metadatas.emplace_back(StorageObjectMetadata{
-            bucket_id, storage_offset,
-            static_cast<int64_t>(object.first.size()), object_total_size, ""});
+            bucket_id, storage_offset, field_size, object_total_size, ""});
         bucket->keys.push_back(object.first);
-        storage_offset += object_total_size + object.first.size();
+        storage_offset += object_total_size + field_size;
     }
+    bucket->data_size = storage_offset;
     return bucket;
 }
 

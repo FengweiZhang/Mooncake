@@ -1623,6 +1623,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         if (!ssd_offload_path.empty()) {
             file_storage_config.storage_filepath = ssd_offload_path;
         }
+        if (executor_)
+            file_storage_config.bucket_value_alignment =
+                executor_->CommandBytes();
         if (executor_ && file_storage_config.storage_backend_type !=
                              StorageBackendType::kBucket) {
             return tl::unexpected(ErrorCode::NOT_SUPPORTED);

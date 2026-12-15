@@ -140,13 +140,29 @@ class Executor final : public TuttiXferExecutor,
         return runtime_->device_info().max_contexts_per_request;
     }
 
+    size_t CommandBytes() const override {
+        return runtime_->device_info().nvme_command_bytes;
+    }
+
+    ErrorCode CheckSource(DirectRead &read) override {
+        const auto &source = *read.source;
+        if (source.offset % CommandBytes() || source.size % CommandBytes())
+            return ErrorCode::NOT_SUPPORTED;
+        std::lock_guard lock(mutex_);
+        if (retained_) return ErrorCode::INTERNAL_ERROR;
+        auto file = Open(source);
+        if (!file) return file.error();
+        read.file = std::move(*file);
+        return ErrorCode::OK;
+    }
+
     ErrorCode Map(DirectRead &read, const std::vector<void *> &buffers,
                   const std::vector<size_t> &sizes) override {
         if (buffers.size() != sizes.size()) return ErrorCode::INVALID_PARAMS;
-        const auto unit = runtime_->device_info().nvme_command_bytes;
+        auto status = CheckSource(read);
+        if (status != ErrorCode::OK) return status;
+        const auto unit = CommandBytes();
         const auto &source = *read.source;
-        if (source.offset % unit || source.size % unit)
-            return ErrorCode::NOT_SUPPORTED;
         std::lock_guard lock(mutex_);
         if (retained_) return ErrorCode::INTERNAL_ERROR;
         size_t left = source.size;
@@ -171,11 +187,7 @@ class Executor final : public TuttiXferExecutor,
                 address += length;
             }
         }
-        if (left) return ErrorCode::BUFFER_OVERFLOW;
-        auto file = Open(source);
-        if (!file) return file.error();
-        read.file = std::move(*file);
-        return ErrorCode::OK;
+        return left ? ErrorCode::BUFFER_OVERFLOW : ErrorCode::OK;
     }
 
     tl::expected<std::shared_ptr<TuttiXferRequest>, ErrorCode> Submit(

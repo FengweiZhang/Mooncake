@@ -223,6 +223,9 @@ struct FileStorageConfig {
 
     int64_t pinned_restore_arena_size = 0;
 
+    // Zero-pad the on-disk key field, keeping the indexed key unchanged.
+    size_t bucket_value_alignment = 1;
+
     // Limits for scanning and iteration operations
     int64_t scanmeta_iterator_keys_limit =
         20000;  // Max number of keys returned per Scan call, required by bucket
@@ -1187,6 +1190,11 @@ class BucketStorageBackend : public StorageBackendInterface {
     std::set<std::pair<int64_t, int64_t>> GUARDED_BY(mutex_) lru_index_;
     int64_t GUARDED_BY(mutex_) next_bucket_ = -1;
     BucketBackendConfig bucket_backend_config_;
+    std::vector<char> key_padding_;
+    size_t KeyPadding(size_t key_end) const {
+        const auto unit = file_storage_config_.bucket_value_alignment;
+        return (unit - key_end % unit) % unit;
+    }
 
     mutable Mutex offloading_mutex_;
     std::unordered_map<std::string, int64_t> GUARDED_BY(offloading_mutex_)

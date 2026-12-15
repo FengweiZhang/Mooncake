@@ -76,6 +76,8 @@ class TuttiXferExecutor {
     virtual bool OwnsDirectory(const std::string &path) const = 0;
     virtual tl::expected<void, ErrorCode> Register(void *base, size_t size) = 0;
     virtual tl::expected<void, ErrorCode> Unregister(void *base) = 0;
+    virtual size_t CommandBytes() const = 0;
+    virtual ErrorCode CheckSource(DirectRead &read) = 0;
     virtual size_t MaxContexts() const = 0;
     virtual ErrorCode Map(DirectRead &read, const std::vector<void *> &buffers,
                           const std::vector<size_t> &sizes) = 0;

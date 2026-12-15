@@ -7,8 +7,10 @@ tl::expected<DirectRead, ErrorCode> Resolve(const QueryResult &query,
                                             Client &client,
                                             FileStorage &storage,
                                             const std::string &endpoint,
-                                            const std::string &key) {
-    if (query.IsLeaseExpired()) return tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                                            const std::string &key,
+                                            bool require_lease = true) {
+    if (require_lease && query.IsLeaseExpired())
+        return tl::unexpected(ErrorCode::LEASE_EXPIRED);
     if (query.object_checksum) return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     for (const auto &replica : query.replicas) {
         if (!replica.is_local_disk_replica() ||
@@ -45,6 +47,31 @@ bool Claim(const std::vector<DirectSlice> &slices,
     return true;
 }
 }  // namespace
+
+std::vector<int> RealClient::BatchLocalDiskStatus(
+    const std::vector<std::string> &keys, bool grant_lease) {
+    std::shared_lock lock(direct_io_mutex_);
+    if (!executor_ || closed_ || !client_ || !file_storage_)
+        return std::vector<int>(keys.size(),
+                                static_cast<int>(ErrorCode::NOT_SUPPORTED));
+    if (keys.empty()) return {};
+    const auto queries = grant_lease ? client_->BatchQuery(keys)
+                                     : client_->BatchQueryReadOnly(keys);
+    std::vector<int> results(keys.size(), 0);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (i >= queries.size()) {
+            results[i] = static_cast<int>(ErrorCode::INTERNAL_ERROR);
+        } else if (!queries[i]) {
+            if (queries[i].error() != ErrorCode::OBJECT_NOT_FOUND)
+                results[i] = static_cast<int>(queries[i].error());
+        } else {
+            auto read = Resolve(*queries[i], *client_, *file_storage_,
+                                local_rpc_addr, keys[i], grant_lease);
+            results[i] = read && executor_->CheckSource(*read) == ErrorCode::OK;
+        }
+    }
+    return results;
+}
 
 GetPlan RealClient::PlanGetBatches(
     const std::vector<std::string> &keys,

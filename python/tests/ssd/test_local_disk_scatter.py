@@ -160,6 +160,33 @@ class LocalDiskScatter(unittest.TestCase):
         self.assertEqual(self.store.close(), 0)
 
     @unittest.skipUnless(XFER_CONFIG, "needs a reserved GPU and tutti-xfer")
+    def test_local_ssd_lookup(self):
+        base = self.setup_direct(use_dict=True)
+        self.keys = [f"model@tp_rank:0@group:0@{uuid.uuid4().hex}" for _ in VALUES]
+        self.offload()
+        for lookup in (
+            self.store.batch_probe_local_ssd,
+            self.store.batch_is_exist_local_ssd,
+        ):
+            self.assertEqual(lookup(self.keys + ["missing"]), [1, 1, 1, 1, 0])
+        for key, value in zip(self.keys, VALUES):
+            self.assertEqual(
+                self.store.batch_get_into_multi_buffers(
+                    [key], [[base]], [[len(value)]]
+                ),
+                [len(value)],
+            )
+            actual = ctypes.create_string_buffer(len(value))
+            self.assertEqual(
+                self.cuda.cudaMemcpy(actual, ctypes.c_void_p(base), len(value), 2), 0
+            )
+            self.assertEqual(actual.raw, value)
+        for path in self.path.rglob("*.bucket"):
+            path.write_bytes(b"")
+        self.assertEqual(self.store.batch_probe_local_ssd(self.keys), [0] * 4)
+        self.assertEqual(self.store.batch_is_exist_local_ssd(self.keys), [0] * 4)
+
+    @unittest.skipUnless(XFER_CONFIG, "needs a reserved GPU and tutti-xfer")
     def test_direct(self):
         # Two CPU QPs, four contexts per request, at least three request slots.
         base = self.setup_direct(use_dict=True)

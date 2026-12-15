@@ -2269,6 +2269,17 @@ PYBIND11_MODULE(_store, m) {
         .def_property_readonly("indices", &GetBatch::Indices);
     py::class_<GetBatchHandle, std::shared_ptr<GetBatchHandle>>(
         m, "GetBatchHandle");
+    auto local_disk_status = [](bool grant_lease) {
+        return [grant_lease](MooncakeStorePyWrapper &self,
+                             const std::vector<std::string> &keys) {
+            auto client = self.real_client_;
+            if (!client)
+                return std::vector<int>(
+                    keys.size(), static_cast<int>(ErrorCode::NOT_SUPPORTED));
+            py::gil_scoped_release release;
+            return client->BatchLocalDiskStatus(keys, grant_lease);
+        };
+    };
     // Only pre-launch resource exhaustion is retryable.
     auto submitted = [](GetSubmission result) -> py::object {
         if (result) return py::cast(*result);
@@ -3356,6 +3367,9 @@ PYBIND11_MODULE(_store, m) {
             "Put object data directly from multiple pre-allocated buffers for "
             "multiple "
             "keys")
+        .def("batch_probe_local_ssd", local_disk_status(false), py::arg("keys"))
+        .def("batch_is_exist_local_ssd", local_disk_status(true),
+             py::arg("keys"))
         .def(
             "plan_get_batches",
             [](MooncakeStorePyWrapper &self,
