@@ -51,7 +51,7 @@ GetPlan RealClient::PlanGetBatches(
     const std::vector<std::vector<void *>> &buffers,
     const std::vector<std::vector<size_t>> &sizes) {
     GetPlan plan;
-    std::shared_lock lock(direct_io_mutex_);
+    std::shared_lock direct_lock(direct_io_mutex_);
     if (!executor_ || closed_ || !client_ || !file_storage_ ||
         keys.size() != buffers.size() || keys.size() != sizes.size()) {
         const auto code =
@@ -110,24 +110,128 @@ GetPlan RealClient::PlanGetBatches(
 
 std::vector<int> RealClient::GetPlannedBatch(
     const std::shared_ptr<GetBatch> &batch, const std::vector<uint32_t> &qps) {
-    if (!batch) return {};
+    auto handle = SubmitGet(batch, std::nullopt, qps);
+    if (!handle)
+        return std::vector<int>(batch ? batch->Indices().size() : 0,
+                                static_cast<int>(handle.error()));
+    // CPU launch completes on the submitting thread.
+    auto result = QueryBatchGet(*handle);
+    if (!result) throw std::runtime_error("CPU GET is still in flight");
+    return std::move(*result);
+}
+
+GetSubmission RealClient::SubmitBatchGet(
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<void *>> &buffers,
+    const std::vector<std::vector<size_t>> &sizes, uintptr_t stream,
+    const std::vector<uint32_t> &qps) {
+    auto plan = PlanGetBatches(keys, buffers, sizes);
+    std::vector<int> results(keys.size(),
+                             static_cast<int>(ErrorCode::BUFFER_OVERFLOW));
+    for (auto [index, error] : plan.errors) results[index] = error;
+    if (plan.batches.size() == 1)
+        return SubmitGet(plan.batches.front(), stream, qps, std::move(results));
+    if (plan.batches.size() > 1)
+        LOG(ERROR) << "Use plan_get_batches to submit " << plan.batches.size()
+                   << " batches";
+    auto handle = std::make_shared<GetBatchHandle>();
+    handle->owner_ = executor_;
+    handle->results_ = std::move(results);
+    return handle;
+}
+
+GetSubmission RealClient::SubmitPlannedBatch(
+    const std::shared_ptr<GetBatch> &batch, uintptr_t stream,
+    const std::vector<uint32_t> &qps) {
+    return SubmitGet(batch, stream, qps);
+}
+
+GetSubmission RealClient::SubmitGet(const std::shared_ptr<GetBatch> &batch,
+                                    std::optional<uintptr_t> stream,
+                                    const std::vector<uint32_t> &qps,
+                                    std::vector<int> results) {
     std::shared_lock lock(direct_io_mutex_);
-    std::vector<int> results(batch->indices_.size(),
-                             static_cast<int>(ErrorCode::INVALID_PARAMS));
-    if (closed_ || !executor_ || batch->owner_.lock() != executor_ ||
+    if (!batch || closed_ || !executor_ || batch->owner_.lock() != executor_ ||
         batch->submitted_.exchange(true))
-        return results;
-    auto status = executor_->Execute(batch->reads_, qps, results);
-    if (status == ErrorCode::OBJECT_REPLICA_BUSY) {
-        batch->submitted_ = false;
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+
+    auto handle = std::make_shared<GetBatchHandle>();
+    handle->owner_ = executor_;
+    if (!results.empty()) handle->indices_ = batch->indices_;
+    handle->results_ = std::move(results);
+    // Publish before launch. Close waits for the shared lock, even if Python
+    // discards its handle or fails to allocate the wrapper.
+    {
+        std::lock_guard guard(async_gets_mutex_);
+        async_gets_.insert(handle);
+    }
+    tl::expected<std::shared_ptr<TuttiXferRequest>, ErrorCode> request;
+    try {
+        request = executor_->Submit(batch->reads_, qps, stream);
+    } catch (...) {
+        std::lock_guard guard(async_gets_mutex_);
+        async_gets_.erase(handle);
+        throw;
+    }
+    if (!request) {
+        std::lock_guard guard(async_gets_mutex_);
+        async_gets_.erase(handle);
+        if (request.error() == ErrorCode::OBJECT_REPLICA_BUSY)
+            batch->submitted_ = false;
+        else
+            batch->reads_.clear();
+        return tl::unexpected(request.error());
+    }
+    handle->request_ = std::move(*request);
+    batch->reads_.clear();
+    return handle;
+}
+
+std::optional<std::vector<int>> RealClient::QueryBatchGet(
+    const std::shared_ptr<GetBatchHandle> &handle) {
+    std::shared_lock lock(direct_io_mutex_);
+    if (!handle || !executor_ || handle->owner_.lock() != executor_)
+        return std::vector<int>{static_cast<int>(ErrorCode::INVALID_PARAMS)};
+    return PollGet(handle);
+}
+
+std::optional<std::vector<int>> RealClient::PollGet(
+    const std::shared_ptr<GetBatchHandle> &handle) {
+    std::lock_guard handle_lock(handle->mutex_);
+    if (!handle->request_) return handle->results_;
+    auto values = executor_->Query(handle->request_);
+    if (!values) return std::nullopt;
+    if (handle->indices_.empty()) {
+        handle->results_ = std::move(*values);
     } else {
-        batch->reads_.clear();
+        for (size_t i = 0; i < values->size(); ++i)
+            handle->results_[handle->indices_[i]] = (*values)[i];
     }
-    if (status != ErrorCode::OK) {
-        for (int &result : results) {
-            if (result >= 0) result = static_cast<int>(status);
+    handle->request_.reset();
+    std::lock_guard guard(async_gets_mutex_);
+    async_gets_.erase(handle);
+    return handle->results_;
+}
+
+ErrorCode RealClient::CloseDirectExecutor() {
+    std::unique_lock lock(direct_io_mutex_);
+    for (auto &weak : plans_) {
+        if (auto batch = weak.lock()) batch->reads_.clear();
+    }
+    plans_.clear();
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    try {
+        while (!async_gets_.empty() &&
+               std::chrono::steady_clock::now() < deadline) {
+            auto handle = *async_gets_.begin();
+            if (!PollGet(handle))
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+    } catch (const std::exception &e) {
+        LOG(ERROR) << "Failed to drain tutti-xfer: " << e.what();
     }
-    return results;
+    for (const auto &handle : async_gets_) executor_->Retain(handle->request_);
+    return executor_->Close();
 }
 }  // namespace mooncake

@@ -5,14 +5,14 @@ no promotion, bucket storage and MOONCAKE_OFFLOAD_FLUSH_PARTIAL_BUCKETS=true.
 """
 
 import ctypes
-from concurrent.futures import ThreadPoolExecutor
 import os
-from pathlib import Path
 import tempfile
 import threading
 import time
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from mooncake.store import MooncakeDistributedStore, ReplicaStatus
 
@@ -24,6 +24,7 @@ OFFSETS = [[(8 * i + j) * PAGE for j in (5, 1)] for i in range(4)]
 SIZES = [[2 * PAGE, 2 * PAGE] for _ in VALUES]
 GUARD = b"\xa5" * (32 * PAGE)
 XFER_CONFIG = os.getenv("TUTTI_XFER_CONFIG")
+GPU_XFER_CONFIG = os.getenv("TUTTI_XFER_GPU_CONFIG")
 
 
 def expected_bytes():
@@ -50,18 +51,18 @@ class LocalDiskScatter(unittest.TestCase):
         ]
         self.store = MooncakeDistributedStore()
         self.addCleanup(self.store.close)
-        self.config = dict(
-            local_hostname="127.0.0.1",
-            metadata_server="P2PHANDSHAKE",
-            global_segment_size=0,
-            local_buffer_size=32 << 20,
-            protocol="tcp",
-            rdma_devices="",
-            master_server_addr=os.environ["MASTER_SERVER"],
-            enable_ssd_offload=True,
-            ssd_offload_path=str(self.path),
-            tenant_id=TENANT,
-        )
+        self.config = {
+            "local_hostname": "127.0.0.1",
+            "metadata_server": "P2PHANDSHAKE",
+            "global_segment_size": 0,
+            "local_buffer_size": 32 << 20,
+            "protocol": "tcp",
+            "rdma_devices": "",
+            "master_server_addr": os.environ["MASTER_SERVER"],
+            "enable_ssd_offload": True,
+            "ssd_offload_path": str(self.path),
+            "tenant_id": TENANT,
+        }
 
     def wait_for_disk(self, keys):
         deadline = time.monotonic() + 20
@@ -116,13 +117,13 @@ class LocalDiskScatter(unittest.TestCase):
             )
         self.assertEqual(len(owners), 1)
 
-    def setup_direct(self, use_dict):
+    def setup_direct(self, use_dict, gpu=False):
         self.cuda = ctypes.CDLL("libcudart.so")
         self.assertEqual(self.cuda.cudaSetDevice(0), 0)
         self.config.update(
             kv_transfer_mode="tutti_xfer_required",
-            tutti_xfer_config_path=XFER_CONFIG,
-            tutti_xfer_initiator="cpu",
+            tutti_xfer_config_path=GPU_XFER_CONFIG if gpu else XFER_CONFIG,
+            tutti_xfer_initiator="gpu" if gpu else "cpu",
         )
         status = (
             self.store.setup(self.config)
@@ -131,11 +132,21 @@ class LocalDiskScatter(unittest.TestCase):
         )
         self.assertEqual(status, 0)
         ptr = ctypes.c_void_p()
-        self.assertEqual(self.cuda.cudaMalloc(ctypes.byref(ptr), len(GUARD)), 0)
+        self.assertEqual(self.cuda.cudaMalloc(ctypes.byref(ptr), len(GUARD) + 65536), 0)
         self.addCleanup(self.cuda.cudaFree, ptr)
         self.addCleanup(self.store.close)
-        self.assertEqual(self.store.register_buffer(ptr.value, len(GUARD)), 0)
-        return ptr.value
+        base = (ptr.value + 65535) & ~65535
+        self.assertEqual(self.store.register_buffer(base, len(GUARD)), 0)
+        return base
+
+    def wait_for_gpu_batch(self, handle):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            result = self.store.query_batch_get(handle)
+            if result is not None:
+                return result
+            time.sleep(0.001)
+        self.fail("GPU GET did not reach terminal state")
 
     @unittest.skipUnless(XFER_CONFIG, "needs a reserved GPU and tutti-xfer")
     def test_registration(self):
@@ -244,6 +255,111 @@ class LocalDiskScatter(unittest.TestCase):
         self.assertEqual(get(self.keys[:1], addrs[:1], SIZES[:1]), [4 * PAGE])
         self.assertEqual(self.store.close(), 0)
         self.assertTrue(all(x < 0 for x in get(full.batches[1])))
+
+    @unittest.skipUnless(
+        GPU_XFER_CONFIG, "needs a reserved GPU with a GPU-QP tutti-xfer config"
+    )
+    def test_gpu_submit_query(self):
+        base = self.setup_direct(use_dict=True, gpu=True)
+        addrs = [[base + offset for offset in row] for row in OFFSETS]
+        segments = self.offload()
+        self.assertEqual(self.store.unmount_and_free_segment(segments), 0)
+        self.assertEqual(
+            self.cuda.cudaMemset(ctypes.c_void_p(base), 0xA5, len(GUARD)), 0
+        )
+        self.assertEqual(self.cuda.cudaDeviceSynchronize(), 0)
+
+        plan = self.store.plan_get_batches(self.keys, addrs, SIZES)
+        self.assertFalse(plan.errors)
+        self.assertEqual([batch.indices for batch in plan.batches], [[0, 1], [2, 3]])
+
+        streams = [ctypes.c_void_p(), ctypes.c_void_p()]
+        for stream in streams:
+            self.assertEqual(
+                self.cuda.cudaStreamCreateWithFlags(ctypes.byref(stream), 1), 0
+            )
+            self.addCleanup(self.cuda.cudaStreamDestroy, stream)
+
+        submit = self.store.submit_batch_get_into_multi_buffers
+        query = self.store.query_batch_get
+        # Warm up lazy CUDA module loading before gating stream A.
+        warmup = submit(self.keys[:1], addrs[:1], SIZES[:1], streams[0].value)
+        self.assertEqual(self.wait_for_gpu_batch(warmup), [4 * PAGE])
+        driver = ctypes.CDLL("libcuda.so.1")
+        gate = ctypes.c_void_p()
+        self.assertEqual(self.cuda.cudaHostAlloc(ctypes.byref(gate), 4, 2), 0)
+        self.addCleanup(self.cuda.cudaFreeHost, gate)
+        word = ctypes.c_uint32.from_address(gate.value)
+        word.value = 0
+        timeout = threading.Timer(5, setattr, args=(word, "value", 1))
+        timeout.start()
+        try:
+            self.assertEqual(driver.cuStreamWaitValue32_v2(streams[0], gate, 1, 1), 0)
+            a, b = [
+                submit(batch, stream.value, [0])
+                for batch, stream in zip(plan.batches, streams, strict=True)
+            ]
+            self.assertIsNone(query(a))
+            self.assertLess(MooncakeDistributedStore().query_batch_get(a)[0], 0)
+            self.assertLess(self.store.unregister_buffer(base), 0)
+        finally:
+            word.value = 1
+            timeout.cancel()
+            timeout.join()
+        for handle in (a, b):
+            self.assertEqual(self.wait_for_gpu_batch(handle), [4 * PAGE] * 2)
+            self.assertEqual(query(handle), [4 * PAGE] * 2)
+        self.assertEqual(self.cuda.cudaDeviceSynchronize(), 0)
+        target = ctypes.create_string_buffer(len(GUARD))
+        self.assertEqual(
+            self.cuda.cudaMemcpy(target, ctypes.c_void_p(base), len(GUARD), 2), 0
+        )
+        self.assertEqual(target.raw, expected_bytes())
+
+        invalid = self.store.plan_get_batches(self.keys[:1], addrs[:1], SIZES[:1])
+        bad_qp = self.store.submit_batch_get_into_multi_buffers(
+            invalid.batches[0], streams[0].value, [99]
+        )
+        self.assertLess(bad_qp, 0)
+        stream = streams[0].value
+        self.assertEqual(query(submit(self.keys, addrs, SIZES, stream)), [-10] * 4)
+        mixed = submit(
+            [self.keys[0], "missing"], [addrs[0], []], [SIZES[0], []], stream
+        )
+        self.assertEqual(self.wait_for_gpu_batch(mixed), [4 * PAGE, -704])
+
+        raced = self.store.plan_get_batches(self.keys[:1], addrs[:1], SIZES[:1])
+        batch = raced.batches[0]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            attempts = list(
+                pool.map(
+                    lambda stream: self.store.submit_batch_get_into_multi_buffers(
+                        batch, stream, [0]
+                    ),
+                    [stream.value for stream in streams] * 2,
+                )
+            )
+        winners = [handle for handle in attempts if not isinstance(handle, int)]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(self.wait_for_gpu_batch(winners[0]), [4 * PAGE])
+
+        # Four slots. Holding terminal handles without querying keeps each slot
+        # occupied, independent of how fast the SSD is.
+        batches = [
+            self.store.plan_get_batches(
+                self.keys[:1], [[base + i * 4 * PAGE]], [[4 * PAGE]]
+            ).batches[0]
+            for i in range(5)
+        ]
+        handles = [submit(batch, stream) for batch in batches[:4]]
+        with self.assertRaises(BlockingIOError):
+            submit(batches[-1], stream)
+        self.assertEqual(self.wait_for_gpu_batch(handles[0]), [4 * PAGE])
+        self.assertEqual(
+            self.wait_for_gpu_batch(submit(batches[-1], stream)), [4 * PAGE]
+        )
+        del handles
+        self.assertEqual(self.store.close(), 0)
 
     def test_restore(self):
         self.assertEqual(self.store.setup(self.config), 0)

@@ -2267,6 +2267,18 @@ PYBIND11_MODULE(_store, m) {
 
     py::class_<GetBatch, std::shared_ptr<GetBatch>>(m, "GetBatch")
         .def_property_readonly("indices", &GetBatch::Indices);
+    py::class_<GetBatchHandle, std::shared_ptr<GetBatchHandle>>(
+        m, "GetBatchHandle");
+    // Only pre-launch resource exhaustion is retryable.
+    auto submitted = [](GetSubmission result) -> py::object {
+        if (result) return py::cast(*result);
+        if (result.error() == ErrorCode::OBJECT_REPLICA_BUSY) {
+            PyErr_SetString(PyExc_BlockingIOError,
+                            "tutti-xfer request resources busy");
+            throw py::error_already_set();
+        }
+        return py::int_(static_cast<int>(result.error()));
+    };
     py::class_<GetPlan>(m, "GetPlan")
         .def_readonly("batches", &GetPlan::batches)
         .def_readonly("errors", &GetPlan::errors);
@@ -2754,7 +2766,13 @@ PYBIND11_MODULE(_store, m) {
         .def(
             "close",
             [](MooncakeStorePyWrapper &self) {
-                int rc = self.store_ ? self.store_->tearDownAll() : 0;
+                auto store = self.store_;
+                int rc = 0;
+                if (store) {
+                    py::gil_scoped_release release;
+                    rc = store->tearDownAll();
+                }
+                if (store != self.store_) return rc;
                 self.store_.reset();
                 self.real_client_.reset();
                 self.use_dummy_client_ = false;
@@ -3396,6 +3414,56 @@ PYBIND11_MODULE(_store, m) {
             "Get object data directly into multiple pre-allocated buffers for "
             "multiple "
             "keys")
+        .def(
+            "submit_batch_get_into_multi_buffers",
+            [submitted](MooncakeStorePyWrapper &self,
+                        const std::shared_ptr<GetBatch> &batch,
+                        uintptr_t stream, const std::vector<uint32_t> &qps) {
+                auto client = self.real_client_;
+                if (!client)
+                    return submitted(tl::unexpected(ErrorCode::INVALID_PARAMS));
+                GetSubmission result;
+                {
+                    py::gil_scoped_release release;
+                    result = client->SubmitPlannedBatch(batch, stream, qps);
+                }
+                return submitted(std::move(result));
+            },
+            py::arg("batch").none(false), py::arg("stream"),
+            py::arg("allowed_qps") = std::vector<uint32_t>{})
+        .def(
+            "submit_batch_get_into_multi_buffers",
+            [submitted](MooncakeStorePyWrapper &self,
+                        const std::vector<std::string> &keys,
+                        const std::vector<std::vector<uintptr_t>> &addrs,
+                        const std::vector<std::vector<size_t>> &sizes,
+                        uintptr_t stream, const std::vector<uint32_t> &qps) {
+                auto client = self.real_client_;
+                if (!client)
+                    return submitted(tl::unexpected(ErrorCode::INVALID_PARAMS));
+                GetSubmission result;
+                {
+                    py::gil_scoped_release release;
+                    result = client->SubmitBatchGet(keys, CastAddrs2Ptrs(addrs),
+                                                    sizes, stream, qps);
+                }
+                return submitted(std::move(result));
+            },
+            py::arg("keys"), py::arg("addrs"), py::arg("sizes"),
+            py::arg("stream"), py::arg("allowed_qps") = std::vector<uint32_t>{})
+        .def(
+            "query_batch_get",
+            [](MooncakeStorePyWrapper &self,
+               const std::shared_ptr<GetBatchHandle> &handle)
+                -> std::optional<std::vector<int>> {
+                auto client = self.real_client_;
+                if (!client)
+                    return std::vector<int>{
+                        static_cast<int>(ErrorCode::INVALID_PARAMS)};
+                py::gil_scoped_release release;
+                return client->QueryBatchGet(handle);
+            },
+            py::arg("handle"))
         .def(
             "batch_get_session_start",
             [](MooncakeStorePyWrapper &self,

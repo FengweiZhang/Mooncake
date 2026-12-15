@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <vector>
 #include <ylt/util/tl/expected.hpp>
 
@@ -15,6 +17,11 @@ namespace mooncake {
 struct BucketReadPlan;
 struct DirectFile;
 class TuttiXferExecutor;
+
+class TuttiXferRequest {
+   public:
+    virtual ~TuttiXferRequest() = default;
+};
 
 struct DirectSlice {
     uintptr_t address;
@@ -47,6 +54,18 @@ struct GetPlan {
     std::map<size_t, int> errors;
 };
 
+struct GetBatchHandle {
+   private:
+    friend class RealClient;
+    std::weak_ptr<TuttiXferExecutor> owner_;
+    std::shared_ptr<TuttiXferRequest> request_;
+    std::mutex mutex_;
+    std::vector<size_t> indices_;
+    std::vector<int> results_;
+};
+
+using GetSubmission = tl::expected<std::shared_ptr<GetBatchHandle>, ErrorCode>;
+
 // Keep the optional runtime and its device headers out of Store's public ABI.
 class TuttiXferExecutor {
    public:
@@ -61,9 +80,14 @@ class TuttiXferExecutor {
     virtual ErrorCode Map(DirectRead &read, const std::vector<void *> &buffers,
                           const std::vector<size_t> &sizes) = 0;
     // Only an unstarted request may return BUSY and retain its plan for retry.
-    virtual ErrorCode Execute(const std::vector<DirectRead> &reads,
-                              const std::vector<uint32_t> &qps,
-                              std::vector<int> &results) = 0;
+    virtual tl::expected<std::shared_ptr<TuttiXferRequest>, ErrorCode> Submit(
+        const std::vector<DirectRead> &reads, const std::vector<uint32_t> &qps,
+        std::optional<uintptr_t> stream) = 0;
+    // A missing result means pending. An unsafe DMA state throws and pins
+    // the request until recovery, so consumers cannot reuse its destinations.
+    virtual std::optional<std::vector<int>> Query(
+        const std::shared_ptr<TuttiXferRequest> &request) = 0;
+    virtual void Retain(const std::shared_ptr<TuttiXferRequest> &request) = 0;
     virtual ErrorCode Close() = 0;
 };
 

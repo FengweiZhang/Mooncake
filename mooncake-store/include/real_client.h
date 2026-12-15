@@ -27,6 +27,7 @@
 #include "nof/nof_runtime.h"
 #include "rpc_types.h"
 #include "ssd_prefetcher.h"
+#include <set>
 #include "tutti_xfer_executor.h"
 #if defined(USE_SUNRISE)
 #include "sunrise_allocator.h"
@@ -135,6 +136,16 @@ class RealClient : public PyClient {
                            const std::vector<std::vector<size_t>> &sizes);
     std::vector<int> GetPlannedBatch(const std::shared_ptr<GetBatch> &batch,
                                      const std::vector<uint32_t> &qps = {});
+    GetSubmission SubmitPlannedBatch(const std::shared_ptr<GetBatch> &batch,
+                                     uintptr_t stream,
+                                     const std::vector<uint32_t> &qps = {});
+    GetSubmission SubmitBatchGet(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &buffers,
+        const std::vector<std::vector<size_t>> &sizes, uintptr_t stream,
+        const std::vector<uint32_t> &qps);
+    std::optional<std::vector<int>> QueryBatchGet(
+        const std::shared_ptr<GetBatchHandle> &handle);
 
     struct WritableBufferRegion {
         void *base{nullptr};
@@ -1364,6 +1375,15 @@ class RealClient : public PyClient {
     std::shared_mutex direct_io_mutex_;
     std::mutex plans_mutex_;
     std::vector<std::weak_ptr<GetBatch>> plans_;
+    std::mutex async_gets_mutex_;
+    std::set<std::shared_ptr<GetBatchHandle>> async_gets_;
+    GetSubmission SubmitGet(const std::shared_ptr<GetBatch> &batch,
+                            std::optional<uintptr_t> stream,
+                            const std::vector<uint32_t> &qps,
+                            std::vector<int> results = {});
+    std::optional<std::vector<int>> PollGet(
+        const std::shared_ptr<GetBatchHandle> &handle);
+    ErrorCode CloseDirectExecutor();
 
     struct SessionRangeReadRequest {
         std::string object_key;

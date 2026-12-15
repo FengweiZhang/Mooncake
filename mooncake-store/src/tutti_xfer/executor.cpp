@@ -63,9 +63,18 @@ struct Registration {
 
 class Executor final : public TuttiXferExecutor,
                        public std::enable_shared_from_this<Executor> {
+    struct Request final : TuttiXferRequest {
+        tx::RequestHandle handle;
+        std::vector<DirectRead> reads;
+        std::vector<int> results;
+        bool prepared = false;
+        bool launched = false;
+        bool retained = false;
+    };
+
    public:
-    explicit Executor(std::unique_ptr<tx::Runtime> runtime, fs::path root)
-        : runtime_(std::move(runtime)), root_(std::move(root)) {}
+    Executor(std::unique_ptr<tx::Runtime> runtime, fs::path root, bool gpu)
+        : runtime_(std::move(runtime)), root_(std::move(root)), gpu_(gpu) {}
 
     bool OwnsDirectory(const std::string &path) const override {
         std::error_code ec;
@@ -169,80 +178,122 @@ class Executor final : public TuttiXferExecutor,
         return ErrorCode::OK;
     }
 
-    ErrorCode Execute(const std::vector<DirectRead> &reads,
-                      const std::vector<uint32_t> &qps,
-                      std::vector<int> &results) override {
+    tl::expected<std::shared_ptr<TuttiXferRequest>, ErrorCode> Submit(
+        const std::vector<DirectRead> &reads, const std::vector<uint32_t> &qps,
+        std::optional<uintptr_t> stream) override {
+        if (gpu_ != stream.has_value())
+            return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+        if (stream && !*stream)
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
         std::vector<tx::queue_manage::QpIndex> bindings;
-        for (auto qp : qps) {
-            if (qp >= runtime_->device_info().cpu_queue_count)
-                return ErrorCode::INVALID_PARAMS;
-            bindings.push_back({0, qp});
-        }
+        for (auto qp : qps) bindings.push_back({0, qp});
         tx::queue_manage::QpList allowed{
             bindings.data(), static_cast<uint32_t>(bindings.size())};
         tx::PrepareOptions options;
         if (!bindings.empty()) options.allowed_qps = &allowed;
+        if (gpu_) {
+            // One warp per request, at most 32 queues on the single controller.
+            options.sqe_capacity = 32;
+            options.wait_capacity = 32;
+        }
+        auto request = std::make_shared<Request>();
+        request->reads = reads;
+        auto &results = request->results;
         std::vector<tx::IoContextDesc> contexts;
         std::unique_lock lock(mutex_);
-        if (retained_) return ErrorCode::INTERNAL_ERROR;
-        for (size_t i = 0; i < reads.size(); ++i) {
-            const auto &read = reads[i];
+        if (retained_ || closed_)
+            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+        for (const auto &read : reads) {
             auto before = contexts.size();
             auto status = Append(read, contexts);
             if (status != ErrorCode::OK) contexts.resize(before);
-            results[i] = status == ErrorCode::OK
-                             ? static_cast<int>(read.source->size)
-                             : static_cast<int>(status);
+            results.push_back(status == ErrorCode::OK
+                                  ? static_cast<int>(read.source->size)
+                                  : static_cast<int>(status));
         }
-        if (contexts.empty()) return ErrorCode::OK;
+        if (contexts.empty()) return request;
+
         auto &path = runtime_->datapath();
-        tx::RequestDesc request;
-        request.initiator = tx::Initiator::CPU;
-        request.contexts = contexts.data();
-        request.context_count = contexts.size();
-        auto prepared = path.prepare(request, options);
-        if (!prepared.ok()) return Translate(prepared.status());
-        for (size_t i = 0; i < reads.size(); ++i) {
-            if (results[i] > 0) {
-                for (auto &slice : reads[i].slices)
-                    active_[slice.address] = slice.address + slice.size;
+        tx::RequestDesc desc;
+        desc.initiator = gpu_ ? tx::Initiator::GPU : tx::Initiator::CPU;
+        desc.contexts = contexts.data();
+        desc.context_count = contexts.size();
+        // Allocate bookkeeping before prepare publishes the request slot.
+        try {
+            for (size_t i = 0; i < reads.size(); ++i) {
+                if (results[i] < 0) continue;
+                for (const auto &slice : reads[i].slices)
+                    active_.emplace(slice.address, slice.address + slice.size);
             }
+            auto prepared = path.prepare(desc, options);
+            if (!prepared.ok()) {
+                Deactivate(*request);
+                return tl::unexpected(Translate(prepared.status()));
+            }
+            request->handle = prepared.value();
+            request->prepared = true;
+        } catch (...) {
+            Deactivate(*request);
+            throw;
         }
-        // prepare pins the handles. Let other threads drive overlapping QP
-        // sets.
         lock.unlock();
-        const auto handle = prepared.value();
-        auto launch = path.launch(handle);
-        auto terminal = path.query(handle);
-        auto released = path.release(handle);
-        lock.lock();
-        if (!released.ok()) {
-            // Keep the runtime, memory and bucket guards alive until DMA is
-            // known to have stopped.
-            retained_ = shared_from_this();
-            for (auto &read : reads) retained_sources_.push_back(read.source);
-            LOG(ERROR) << "tutti-xfer retained request: " << released.message();
-            return ErrorCode::INTERNAL_ERROR;
+        tx::LaunchOptions launch;
+        if (stream) launch.stream = reinterpret_cast<cudaStream_t>(*stream);
+        try {
+            request->launched = path.launch(request->handle, launch).ok();
+        } catch (...) {
+            LOG(ERROR) << "tutti-xfer launch threw, tracking prepared request";
         }
-        const bool completed =
-            launch.ok() && terminal.ok() &&
-            terminal.value().state == tx::RequestState::COMPLETED &&
-            terminal.value().status.ok();
-        for (size_t i = 0; i < reads.size(); ++i) {
-            if (results[i] < 0) continue;
-            for (auto &slice : reads[i].slices) active_.erase(slice.address);
-            if (!completed)
-                results[i] = static_cast<int>(ErrorCode::FILE_READ_FAIL);
-            else if (std::chrono::steady_clock::now() >= reads[i].deadline)
-                results[i] = static_cast<int>(ErrorCode::LEASE_EXPIRED);
+        return request;
+    }
+
+    std::optional<std::vector<int>> Query(
+        const std::shared_ptr<TuttiXferRequest> &handle) override {
+        auto &request = static_cast<Request &>(*handle);
+        if (request.retained)
+            throw std::runtime_error("tutti-xfer DMA retained");
+        if (!request.prepared) return std::move(request.results);
+        auto &path = runtime_->datapath();
+        bool completed = false;
+        try {
+            auto status = path.query(request.handle);
+            if (!status.ok())
+                throw std::runtime_error(status.status().message());
+            if (status.value().state == tx::RequestState::IN_FLIGHT)
+                return std::nullopt;
+            auto released = path.release(request.handle);
+            if (!released.ok()) throw std::runtime_error(released.message());
+            completed = request.launched &&
+                        status.value().state == tx::RequestState::COMPLETED &&
+                        status.value().status.ok();
+        } catch (...) {
+            Retain(handle);
+            throw;
         }
-        if (completed && FlushGpuWrites() != ErrorCode::OK) {
-            for (int &result : results) {
-                if (result >= 0)
-                    result = static_cast<int>(ErrorCode::NOT_SUPPORTED);
-            }
+        const auto status =
+            completed ? FlushGpuWrites() : ErrorCode::FILE_READ_FAIL;
+        std::lock_guard lock(mutex_);
+        Deactivate(request);
+        for (size_t i = 0; i < request.reads.size(); ++i) {
+            if (request.results[i] < 0) continue;
+            if (status != ErrorCode::OK)
+                request.results[i] = static_cast<int>(status);
+            else if (std::chrono::steady_clock::now() >=
+                     request.reads[i].deadline)
+                request.results[i] = static_cast<int>(ErrorCode::LEASE_EXPIRED);
         }
-        return ErrorCode::OK;
+        return std::move(request.results);
+    }
+
+    void Retain(const std::shared_ptr<TuttiXferRequest> &handle) override {
+        std::lock_guard lock(mutex_);
+        auto &request = static_cast<Request &>(*handle);
+        if (request.retained) return;
+        request.retained = true;
+        retained_ = shared_from_this();
+        retained_requests_.push_back(handle);
+        LOG(ERROR)
+            << "tutti-xfer DMA state unknown, preserving request resources";
     }
 
     ErrorCode Close() override {
@@ -266,6 +317,14 @@ class Executor final : public TuttiXferExecutor,
     }
 
    private:
+    void Deactivate(const Request &request) {
+        for (size_t i = 0; i < request.reads.size(); ++i) {
+            if (request.results[i] < 0) continue;
+            for (const auto &slice : request.reads[i].slices)
+                active_.erase(slice.address);
+        }
+    }
+
     std::map<uintptr_t, Registration>::iterator FindRegion(uintptr_t address) {
         auto next = memory_.upper_bound(address);
         if (next == memory_.begin()) return memory_.end();
@@ -325,6 +384,7 @@ class Executor final : public TuttiXferExecutor,
         } else {
             rc = cudaErrorNotSupported;
         }
+        cudaSetDevice(previous);
         return rc == cudaSuccess ? ErrorCode::OK : ErrorCode::NOT_SUPPORTED;
 #else
         return ErrorCode::NOT_SUPPORTED;
@@ -381,8 +441,9 @@ class Executor final : public TuttiXferExecutor,
     uint64_t generation_ = 0;
     std::map<std::string, std::shared_ptr<DirectFile>> files_;
     std::map<uintptr_t, uintptr_t> active_;
+    const bool gpu_;
     std::shared_ptr<Executor> retained_;
-    std::vector<std::shared_ptr<BucketReadPlan>> retained_sources_;
+    std::vector<std::shared_ptr<TuttiXferRequest>> retained_requests_;
     bool closed_ = false;
 };
 }  // namespace
@@ -396,7 +457,8 @@ TuttiXferExecutor::Create(const std::string &mode,
     if (mode != "tutti_xfer_required" || config_path.empty()) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (initiator != "cpu") return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    if (initiator != "cpu" && initiator != "gpu")
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
 #ifdef STORE_USE_TUTTI_XFER
     auto runtime = tx::Runtime::create(config_path);
     if (!runtime.ok()) {
@@ -405,14 +467,17 @@ TuttiXferExecutor::Create(const std::string &mode,
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     }
     const auto &info = runtime.value()->device_info();
-    if (info.controllers.size() != 1 || !info.cpu_queue_count ||
+    const bool supports_initiator =
+        initiator == "cpu" ? info.cpu_queue_count : info.gpu_queue_count;
+    if (info.controllers.size() != 1 || !supports_initiator ||
         !info.max_contexts_per_request || !info.max_inflight_requests) {
         return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     }
     std::error_code ec;
     auto root = fs::canonical(info.controllers.front().view_path, ec);
     if (ec) return tl::unexpected(ErrorCode::NOT_SUPPORTED);
-    return std::make_shared<Executor>(std::move(runtime).value(), root);
+    return std::make_shared<Executor>(std::move(runtime).value(), root,
+                                      initiator == "gpu");
 #else
     return tl::unexpected(ErrorCode::NOT_SUPPORTED);
 #endif

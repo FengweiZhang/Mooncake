@@ -1940,12 +1940,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
             }
         }
         if (executor_) {
-            std::unique_lock lock(direct_io_mutex_);
-            for (auto &weak : plans_) {
-                if (auto batch = weak.lock()) batch->reads_.clear();
-            }
-            plans_.clear();
-            const ErrorCode rc = executor_->Close();
+            const ErrorCode rc = CloseDirectExecutor();
             if (rc != ErrorCode::OK) return tl::unexpected(rc);
         }
         ErrorCode shm_rc;
@@ -1960,12 +1955,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     }
 
     if (executor_) {
-        std::unique_lock lock(direct_io_mutex_);
-        for (auto &weak : plans_) {
-            if (auto batch = weak.lock()) batch->reads_.clear();
-        }
-        plans_.clear();
-        auto rc = executor_->Close();
+        auto rc = CloseDirectExecutor();
         if (rc != ErrorCode::OK) return tl::unexpected(rc);
     }
 
