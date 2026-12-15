@@ -12,16 +12,16 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 
 from mooncake.store import MooncakeDistributedStore, ReplicaStatus
 
 PAGE = 4096
 TENANT = "default"
 # The packed bucket includes the tenant, separator and key before each value.
-KEYS = [f"kv-{i}".ljust(PAGE - len(TENANT) - 1, "_") for i in range(4)]
 VALUES = [b"".join(bytes([4 * i + j]) * PAGE for j in range(4)) for i in range(4)]
 OFFSETS = [[(8 * i + j) * PAGE for j in (5, 1)] for i in range(4)]
-SIZES = [[2 * PAGE, 2 * PAGE] for _ in KEYS]
+SIZES = [[2 * PAGE, 2 * PAGE] for _ in VALUES]
 GUARD = b"\xa5" * (32 * PAGE)
 XFER_CONFIG = os.getenv("TUTTI_XFER_CONFIG")
 
@@ -43,6 +43,11 @@ class LocalDiskScatter(unittest.TestCase):
         directory = tempfile.TemporaryDirectory(dir=root)
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name)
+        suffix = uuid.uuid4().hex[:8]
+        self.keys = [
+            f"kv-{suffix}-{i}".ljust(PAGE - len(TENANT) - 1, "_")
+            for i in range(len(VALUES))
+        ]
         self.store = MooncakeDistributedStore()
         self.addCleanup(self.store.close)
         self.config = dict(
@@ -76,16 +81,16 @@ class LocalDiskScatter(unittest.TestCase):
     def offload(self):
         segment = self.store.allocate_and_mount_segment(32 << 20)
         self.assertEqual(segment["ret"], 0)
-        for key, value in zip(KEYS, VALUES):
+        for key, value in zip(self.keys, VALUES):
             self.assertEqual(self.store.put(key, value), 0)
-        self.wait_for_disk(KEYS)
+        self.wait_for_disk(self.keys)
         return segment["segment_ids"]
 
     def check_buckets(self):
-        replicas = self.store.batch_get_replica_desc(KEYS)
+        replicas = self.store.batch_get_replica_desc(self.keys)
         buckets = {p: p.read_bytes() for p in self.path.rglob("*.bucket")}
         owners = set()
-        for key, value, offsets in zip(KEYS, VALUES, OFFSETS):
+        for key, value, offsets in zip(self.keys, VALUES, OFFSETS):
             (replica,) = replicas[key]
             self.assertTrue(replica.is_local_disk_replica())
             self.assertEqual(replica.status, ReplicaStatus.COMPLETE)
@@ -156,9 +161,11 @@ class LocalDiskScatter(unittest.TestCase):
         )
         self.assertEqual(self.cuda.cudaDeviceSynchronize(), 0)
         self.assertTrue(
-            any(r.is_memory_replica() for r in self.store.get_replica_desc(KEYS[0]))
+            any(
+                r.is_memory_replica() for r in self.store.get_replica_desc(self.keys[0])
+            )
         )
-        self.assertEqual(get(KEYS[:1], addrs[:1], SIZES[:1]), [4 * PAGE])
+        self.assertEqual(get(self.keys[:1], addrs[:1], SIZES[:1]), [4 * PAGE])
         cursor = 0
         for address, size in zip(addrs[0], SIZES[0]):
             actual = ctypes.create_string_buffer(size)
@@ -167,7 +174,7 @@ class LocalDiskScatter(unittest.TestCase):
             )
             self.assertEqual(actual.raw, VALUES[0][cursor : cursor + size])
             cursor += size
-        large = "large".ljust(len(KEYS[0]), "_")
+        large = "large".ljust(len(self.keys[0]), "_")
         self.assertEqual(self.store.put(large, b"l" * (5 * PAGE)), 0)
         self.wait_for_disk([large])
         self.assertEqual(self.store.unmount_and_free_segment(segments), 0)
@@ -177,14 +184,14 @@ class LocalDiskScatter(unittest.TestCase):
         self.assertFalse(too_many.batches)
 
         invalid = plan(
-            KEYS,
+            self.keys,
             [[base + 1], [base], [base + len(GUARD)], [base]],
             [[4 * PAGE], [PAGE], [4 * PAGE], [PAGE - 1]],
         )
         self.assertEqual(list(invalid.errors), list(range(4)))
         self.assertFalse(invalid.batches)
         mixed = plan(
-            [KEYS[0], "missing", KEYS[0], KEYS[1]],
+            [self.keys[0], "missing", self.keys[0], self.keys[1]],
             [addrs[0], [], addrs[1], addrs[0]],
             [SIZES[0], [], SIZES[1], SIZES[0]],
         )
@@ -192,8 +199,8 @@ class LocalDiskScatter(unittest.TestCase):
         self.assertEqual(mixed.batches[0].indices, [0, 2])
         self.assertEqual(get(mixed.batches[0]), [4 * PAGE] * 2)
         self.assertTrue(all(x < 0 for x in get(mixed.batches[0])))
-        self.assertEqual(get(KEYS, addrs, SIZES), [-10] * 4)
-        full = plan(KEYS, addrs, SIZES)
+        self.assertEqual(get(self.keys, addrs, SIZES), [-10] * 4)
+        full = plan(self.keys, addrs, SIZES)
         self.assertEqual([b.indices for b in full.batches], [[0, 1], [2, 3]])
         self.assertFalse(full.errors)
         self.assertEqual(self.store.unregister_buffer(base), 0)
@@ -209,29 +216,32 @@ class LocalDiskScatter(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=3) as pool:
             for _ in range(8):
                 batches = [
-                    plan(KEYS[i:j], addrs[i:j], SIZES[i:j]).batches[0]
+                    plan(self.keys[i:j], addrs[i:j], SIZES[i:j]).batches[0]
                     for i, j in ((0, 2), (2, 3), (3, 4))
                 ]
                 results = list(pool.map(submit, batches, [[0, 1], [1], [0]]))
                 self.assertEqual(results, [[4 * PAGE] * 2, [4 * PAGE], [4 * PAGE]])
-            batch = plan(KEYS[:1], addrs[:1], SIZES[:1]).batches[0]
+            batch = plan(self.keys[:1], addrs[:1], SIZES[:1]).batches[0]
             repeated = list(pool.map(submit, [batch] * 3, [[0, 1], [1], [0]]))
             self.assertEqual(repeated.count([4 * PAGE]), 1)
-        self.assertEqual(get(KEYS[:1], addrs[:1], [[2 * PAGE, 3 * PAGE]]), [4 * PAGE])
+        self.assertEqual(
+            get(self.keys[:1], addrs[:1], [[2 * PAGE, 3 * PAGE]]), [4 * PAGE]
+        )
         target = ctypes.create_string_buffer(len(GUARD))
         self.assertEqual(
             self.cuda.cudaMemcpy(target, ctypes.c_void_p(base), len(GUARD), 2), 0
         )
         self.assertEqual(target.raw, expected_bytes())
 
-        old = plan(KEYS, addrs, SIZES)
-        for path in self.path.glob("*.bucket"):
+        old = plan(self.keys, addrs, SIZES)
+        for path in self.path.rglob("*.bucket"):
             replacement = path.with_suffix(".new")
             replacement.write_bytes(path.read_bytes())
             replacement.replace(path)
         for batch in old.batches:
             self.assertTrue(all(x < 0 for x in get(batch)))
-        self.assertEqual(get(KEYS[:1], addrs[:1], SIZES[:1]), [4 * PAGE])
+        self.assertTrue(all(x < 0 for x in get(full.batches[1])))
+        self.assertEqual(get(self.keys[:1], addrs[:1], SIZES[:1]), [4 * PAGE])
         self.assertEqual(self.store.close(), 0)
         self.assertTrue(all(x < 0 for x in get(full.batches[1])))
 
@@ -245,7 +255,7 @@ class LocalDiskScatter(unittest.TestCase):
         self.assertEqual(self.store.register_buffer(base, len(target)), 0)
         try:
             addrs = [[base + offset for offset in row] for row in OFFSETS]
-            results = self.store.batch_get_into_multi_buffers(KEYS, addrs, SIZES)
+            results = self.store.batch_get_into_multi_buffers(self.keys, addrs, SIZES)
             self.assertEqual(results, list(map(len, VALUES)))
             self.assertEqual(target.raw, expected_bytes())
         finally:
