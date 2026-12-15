@@ -1939,6 +1939,15 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
                 return tl::unexpected(rc);
             }
         }
+        if (executor_) {
+            std::unique_lock lock(direct_io_mutex_);
+            for (auto &weak : plans_) {
+                if (auto batch = weak.lock()) batch->reads_.clear();
+            }
+            plans_.clear();
+            const ErrorCode rc = executor_->Close();
+            if (rc != ErrorCode::OK) return tl::unexpected(rc);
+        }
         ErrorCode shm_rc;
         {
             std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
@@ -1952,6 +1961,10 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
 
     if (executor_) {
         std::unique_lock lock(direct_io_mutex_);
+        for (auto &weak : plans_) {
+            if (auto batch = weak.lock()) batch->reads_.clear();
+        }
+        plans_.clear();
         auto rc = executor_->Close();
         if (rc != ErrorCode::OK) return tl::unexpected(rc);
     }
@@ -8488,8 +8501,20 @@ std::vector<int> RealClient::batch_get_into_multi_buffers(
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node) {
     if (executor_) {
-        return std::vector<int>(keys.size(),
-                                static_cast<int>(ErrorCode::NOT_SUPPORTED));
+        auto plan = PlanGetBatches(keys, all_buffers, all_sizes);
+        std::vector<int> results(keys.size(),
+                                 static_cast<int>(ErrorCode::BUFFER_OVERFLOW));
+        for (const auto &[index, error] : plan.errors) results[index] = error;
+        if (plan.batches.size() > 1) {
+            LOG(ERROR) << "Use plan_get_batches to submit "
+                       << plan.batches.size() << " batches";
+        } else if (!plan.batches.empty()) {
+            const auto &batch = plan.batches.front();
+            auto values = GetPlannedBatch(batch);
+            for (size_t i = 0; i < values.size(); ++i)
+                results[batch->indices_[i]] = values[i];
+        }
+        return results;
     }
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<int64_t, ErrorCode>>>(

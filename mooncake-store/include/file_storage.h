@@ -22,6 +22,9 @@ class FileStorage {
 
     tl::expected<void, ErrorCode> Init();
 
+    tl::expected<std::shared_ptr<BucketReadPlan>, ErrorCode> AcquireReadPlan(
+        const TenantId& tenant, const std::string& key, uint64_t expected_size);
+
     void RemoveAll();
 
     /**

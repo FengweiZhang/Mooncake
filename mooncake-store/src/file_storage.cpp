@@ -448,6 +448,15 @@ bool FileStorage::IsPerBucketSoftOffloadError(ErrorCode error) {
            error == ErrorCode::OBJECT_ALREADY_EXISTS;
 }
 
+tl::expected<std::shared_ptr<BucketReadPlan>, ErrorCode>
+FileStorage::AcquireReadPlan(const TenantId& tenant, const std::string& key,
+                             uint64_t expected_size) {
+    auto backend =
+        std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
+    if (!backend) return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    return backend->AcquireReadPlan(tenant.MakeScopedKey(key), expected_size);
+}
+
 tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
     const std::vector<OffloadTaskItem>& offloading_objects) {
     if (offloading_objects.empty()) {

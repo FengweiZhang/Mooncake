@@ -47,6 +47,7 @@ struct BucketMetadata {
     // Runtime-only fields (not serialized) for safe deletion support
     // Tracks number of in-flight reads to enable safe bucket deletion
     mutable std::atomic<int32_t> inflight_reads_{0};
+    std::atomic<bool> retired{false};
     // Last access timestamp in nanoseconds; used by LRU eviction policy.
     // Updated on every read with relaxed ordering (approximate is sufficient).
     mutable std::atomic<int64_t> last_access_ns_{0};
@@ -152,6 +153,13 @@ class BucketReadGuard {
 
    private:
     std::shared_ptr<BucketMetadata> bucket_;
+};
+
+struct BucketReadPlan {
+    std::string path;
+    uint64_t offset;
+    uint64_t size;
+    BucketReadGuard guard;
 };
 
 struct OffloadMetadata {
@@ -780,6 +788,9 @@ class BucketStorageBackend : public StorageBackendInterface {
                          const BucketBackendConfig& bucket_backend_config_);
 
     ~BucketStorageBackend();
+
+    tl::expected<std::shared_ptr<BucketReadPlan>, ErrorCode> AcquireReadPlan(
+        const std::string& storage_key, uint64_t expected_size);
 
     /**
      * @brief Offload objects in batches

@@ -2768,6 +2768,37 @@ TEST_F(StorageBackendTest, BucketStorageBackend_BatchLoadWithMixedBuckets) {
     EXPECT_EQ(std::string(readB2.get(), valueB2.size()), valueB2);
 }
 
+TEST_F(StorageBackendTest, DirectReadPlanPinsTenantValueUntilRelease) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketStorageBackend backend(config, BucketBackendConfig{});
+    ASSERT_TRUE(backend.Init());
+    const auto key = TenantId("owner").MakeScopedKey("kv");
+    std::string value(4096, 'v');
+    ASSERT_TRUE(
+        backend.BatchOffload({{key, {{value.data(), value.size()}}}},
+                             [](const auto&, auto&) { return ErrorCode::OK; }));
+    EXPECT_FALSE(backend.AcquireReadPlan(TenantId("peer").MakeScopedKey("kv"),
+                                         value.size()));
+    EXPECT_FALSE(backend.AcquireReadPlan(key, value.size() + 1));
+    auto plan = backend.AcquireReadPlan(key, value.size());
+    ASSERT_TRUE(plan);
+    EXPECT_EQ((*plan)->offset, key.size());
+    EXPECT_EQ((*plan)->size, value.size());
+    auto path = (*plan)->path;
+    auto generation = (*plan)->guard.get();
+    std::thread evict([&] { backend.RemoveAll(); });
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!generation->retired && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    EXPECT_TRUE(generation->retired);
+    EXPECT_FALSE(backend.AcquireReadPlan(key, value.size()));
+    EXPECT_TRUE(fs::exists(path));
+    plan->reset();
+    evict.join();
+    EXPECT_FALSE(fs::exists(path));
+}
+
 TEST_F(StorageBackendTest, BucketStorageBackend_BatchLoadSpanReadsWindow) {
     FileStorageConfig config;
     config.storage_filepath = data_path;

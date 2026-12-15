@@ -1,6 +1,8 @@
 #include "tutti_xfer_executor.h"
 
 #ifdef STORE_USE_TUTTI_XFER
+#include "storage_backend.h"
+#include <sys/stat.h>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -8,15 +10,34 @@
 #include <tutti_xfer/tutti_xfer.h>
 #ifdef TUTTI_USE_CUDA
 #include <cuda.h>
+#include <cuda_runtime_api.h>
 #endif
 #endif
 
 namespace mooncake {
 #ifdef STORE_USE_TUTTI_XFER
-namespace {
 namespace tx = tutti_xfer;
 namespace fs = std::filesystem;
 
+struct DirectFile {
+    tx::FileHandle handle;
+    std::weak_ptr<BucketMetadata> bucket;
+    struct stat identity;
+
+    bool Matches(const BucketReadPlan &source) const {
+        struct stat current{};
+        return bucket.lock() == source.guard.get() &&
+               !source.guard.get()->retired &&
+               stat(source.path.c_str(), &current) == 0 &&
+               identity.st_dev == current.st_dev &&
+               identity.st_ino == current.st_ino &&
+               identity.st_size == current.st_size &&
+               identity.st_ctim.tv_sec == current.st_ctim.tv_sec &&
+               identity.st_ctim.tv_nsec == current.st_ctim.tv_nsec;
+    }
+};
+
+namespace {
 ErrorCode Translate(const tx::Status &status) {
     if (status.ok()) return ErrorCode::OK;
     LOG(ERROR) << "tutti-xfer: " << status.message();
@@ -37,9 +58,11 @@ ErrorCode Translate(const tx::Status &status) {
 struct Registration {
     size_t size;
     tx::MemoryHandle handle;
+    uint64_t generation;
 };
 
-class Executor final : public TuttiXferExecutor {
+class Executor final : public TuttiXferExecutor,
+                       public std::enable_shared_from_this<Executor> {
    public:
     explicit Executor(std::unique_ptr<tx::Runtime> runtime, fs::path root)
         : runtime_(std::move(runtime)), root_(std::move(root)) {}
@@ -57,6 +80,7 @@ class Executor final : public TuttiXferExecutor {
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
         std::lock_guard lock(mutex_);
+        if (retained_) return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         auto next = memory_.lower_bound(start);
         if (next != memory_.end() && next->first == start &&
             next->second.size == size)
@@ -80,35 +104,286 @@ class Executor final : public TuttiXferExecutor {
 #endif
         auto handle = runtime_->datapath().register_memory(base, size);
         if (!handle.ok()) return tl::unexpected(Translate(handle.status()));
-        memory_.emplace(start, Registration{size, handle.value()});
+        memory_.emplace(start,
+                        Registration{size, handle.value(), ++generation_});
         return {};
     }
 
     tl::expected<void, ErrorCode> Unregister(void *base) override {
         std::lock_guard lock(mutex_);
+        if (retained_) return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         auto it = memory_.find(reinterpret_cast<uintptr_t>(base));
         if (it == memory_.end())
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        const uintptr_t end = it->first + it->second.size;
+        auto active = active_.lower_bound(it->first);
+        if ((active != active_.end() && active->first < end) ||
+            (active != active_.begin() &&
+             std::prev(active)->second > it->first))
+            return tl::unexpected(ErrorCode::OBJECT_REPLICA_BUSY);
         auto status = runtime_->datapath().unregister_memory(it->second.handle);
         if (!status.ok()) return tl::unexpected(Translate(status));
         memory_.erase(it);
         return {};
     }
 
-    ErrorCode Close() override {
-        for (const auto &[base, region] : memory_) {
-            auto status = runtime_->datapath().unregister_memory(region.handle);
-            if (!status.ok()) return Translate(status);
+    size_t MaxContexts() const override {
+        return runtime_->device_info().max_contexts_per_request;
+    }
+
+    ErrorCode Map(DirectRead &read, const std::vector<void *> &buffers,
+                  const std::vector<size_t> &sizes) override {
+        if (buffers.size() != sizes.size()) return ErrorCode::INVALID_PARAMS;
+        const auto unit = runtime_->device_info().nvme_command_bytes;
+        const auto &source = *read.source;
+        if (source.offset % unit || source.size % unit)
+            return ErrorCode::NOT_SUPPORTED;
+        std::lock_guard lock(mutex_);
+        if (retained_) return ErrorCode::INTERNAL_ERROR;
+        size_t left = source.size;
+        for (size_t i = 0; i < sizes.size() && left; ++i) {
+            auto address = reinterpret_cast<uintptr_t>(buffers[i]);
+            size_t bytes = std::min(sizes[i], left);
+            if (!bytes || address % unit || bytes % unit ||
+                sizes[i] > UINTPTR_MAX - address)
+                return ErrorCode::INVALID_PARAMS;
+            while (bytes) {
+                auto region = FindRegion(address);
+                if (region == memory_.end())
+                    return ErrorCode::FILE_INVALID_BUFFER;
+                const auto available =
+                    region->second.size - (address - region->first);
+                const auto length = std::min(bytes, available);
+                read.slices.push_back({address, length,
+                                       source.offset + source.size - left,
+                                       region->second.generation});
+                left -= length;
+                bytes -= length;
+                address += length;
+            }
         }
-        memory_.clear();
-        return Translate(runtime_->shutdown());
+        if (left) return ErrorCode::BUFFER_OVERFLOW;
+        auto file = Open(source);
+        if (!file) return file.error();
+        read.file = std::move(*file);
+        return ErrorCode::OK;
+    }
+
+    ErrorCode Execute(const std::vector<DirectRead> &reads,
+                      const std::vector<uint32_t> &qps,
+                      std::vector<int> &results) override {
+        std::vector<tx::queue_manage::QpIndex> bindings;
+        for (auto qp : qps) {
+            if (qp >= runtime_->device_info().cpu_queue_count)
+                return ErrorCode::INVALID_PARAMS;
+            bindings.push_back({0, qp});
+        }
+        tx::queue_manage::QpList allowed{
+            bindings.data(), static_cast<uint32_t>(bindings.size())};
+        tx::PrepareOptions options;
+        if (!bindings.empty()) options.allowed_qps = &allowed;
+        std::vector<tx::IoContextDesc> contexts;
+        std::unique_lock lock(mutex_);
+        if (retained_) return ErrorCode::INTERNAL_ERROR;
+        for (size_t i = 0; i < reads.size(); ++i) {
+            const auto &read = reads[i];
+            auto before = contexts.size();
+            auto status = Append(read, contexts);
+            if (status != ErrorCode::OK) contexts.resize(before);
+            results[i] = status == ErrorCode::OK
+                             ? static_cast<int>(read.source->size)
+                             : static_cast<int>(status);
+        }
+        if (contexts.empty()) return ErrorCode::OK;
+        auto &path = runtime_->datapath();
+        tx::RequestDesc request;
+        request.initiator = tx::Initiator::CPU;
+        request.contexts = contexts.data();
+        request.context_count = contexts.size();
+        auto prepared = path.prepare(request, options);
+        if (!prepared.ok()) return Translate(prepared.status());
+        for (size_t i = 0; i < reads.size(); ++i) {
+            if (results[i] > 0) {
+                for (auto &slice : reads[i].slices)
+                    active_[slice.address] = slice.address + slice.size;
+            }
+        }
+        // prepare pins the handles. Let other threads drive overlapping QP
+        // sets.
+        lock.unlock();
+        const auto handle = prepared.value();
+        auto launch = path.launch(handle);
+        auto terminal = path.query(handle);
+        auto released = path.release(handle);
+        lock.lock();
+        if (!released.ok()) {
+            // Keep the runtime, memory and bucket guards alive until DMA is
+            // known to have stopped.
+            retained_ = shared_from_this();
+            for (auto &read : reads) retained_sources_.push_back(read.source);
+            LOG(ERROR) << "tutti-xfer retained request: " << released.message();
+            return ErrorCode::INTERNAL_ERROR;
+        }
+        const bool completed =
+            launch.ok() && terminal.ok() &&
+            terminal.value().state == tx::RequestState::COMPLETED &&
+            terminal.value().status.ok();
+        for (size_t i = 0; i < reads.size(); ++i) {
+            if (results[i] < 0) continue;
+            for (auto &slice : reads[i].slices) active_.erase(slice.address);
+            if (!completed)
+                results[i] = static_cast<int>(ErrorCode::FILE_READ_FAIL);
+            else if (std::chrono::steady_clock::now() >= reads[i].deadline)
+                results[i] = static_cast<int>(ErrorCode::LEASE_EXPIRED);
+        }
+        if (completed && FlushGpuWrites() != ErrorCode::OK) {
+            for (int &result : results) {
+                if (result >= 0)
+                    result = static_cast<int>(ErrorCode::NOT_SUPPORTED);
+            }
+        }
+        return ErrorCode::OK;
+    }
+
+    ErrorCode Close() override {
+        std::lock_guard lock(mutex_);
+        if (retained_) return ErrorCode::INTERNAL_ERROR;
+        for (auto it = memory_.begin(); it != memory_.end();) {
+            auto status =
+                runtime_->datapath().unregister_memory(it->second.handle);
+            if (!status.ok()) return Translate(status);
+            it = memory_.erase(it);
+        }
+        for (auto it = files_.begin(); it != files_.end();) {
+            auto status = runtime_->datapath().close_file(it->second->handle);
+            if (!status.ok()) return Translate(status);
+            it = files_.erase(it);
+        }
+        if (closed_) return ErrorCode::OK;
+        const auto rc = Translate(runtime_->shutdown());
+        if (rc == ErrorCode::OK) closed_ = true;
+        return rc;
     }
 
    private:
+    std::map<uintptr_t, Registration>::iterator FindRegion(uintptr_t address) {
+        auto next = memory_.upper_bound(address);
+        if (next == memory_.begin()) return memory_.end();
+        auto region = std::prev(next);
+        return address - region->first < region->second.size ? region
+                                                             : memory_.end();
+    }
+
+    ErrorCode Append(const DirectRead &read,
+                     std::vector<tx::IoContextDesc> &contexts) {
+        if (std::chrono::steady_clock::now() >= read.deadline)
+            return ErrorCode::LEASE_EXPIRED;
+        if (!read.file->Matches(*read.source))
+            return ErrorCode::INVALID_REPLICA;
+        for (const auto &slice : read.slices) {
+            auto region = FindRegion(slice.address);
+            if (region == memory_.end() ||
+                region->second.generation != slice.generation)
+                return ErrorCode::FILE_INVALID_BUFFER;
+            auto it = active_.lower_bound(slice.address);
+            if ((it != active_.end() &&
+                 it->first < slice.address + slice.size) ||
+                (it != active_.begin() &&
+                 std::prev(it)->second > slice.address))
+                return ErrorCode::INVALID_PARAMS;
+            contexts.push_back({read.file->handle, region->second.handle,
+                                slice.file_offset,
+                                slice.address - region->first, slice.size});
+        }
+        return ErrorCode::OK;
+    }
+
+    ErrorCode FlushGpuWrites() const {
+#ifdef TUTTI_USE_CUDA
+        int previous = -1;
+        if (cudaGetDevice(&previous) != cudaSuccess)
+            return ErrorCode::NOT_SUPPORTED;
+        const int device = runtime_->device_info().accel_id;
+        if (cudaSetDevice(device) != cudaSuccess)
+            return ErrorCode::NOT_SUPPORTED;
+        int ordering = 0;
+        auto rc = cudaDeviceGetAttribute(
+            &ordering, cudaDevAttrGPUDirectRDMAWritesOrdering, device);
+        if (rc == cudaSuccess &&
+            ordering >= cudaGPUDirectRDMAWritesOrderingOwner) {
+            cudaSetDevice(previous);
+            return ErrorCode::OK;
+        }
+        int flush_options = 0;
+        rc = cudaDeviceGetAttribute(
+            &flush_options, cudaDevAttrGPUDirectRDMAFlushWritesOptions, device);
+        if (rc == cudaSuccess &&
+            (flush_options & cudaFlushGPUDirectRDMAWritesOptionHost)) {
+            rc = cudaDeviceFlushGPUDirectRDMAWrites(
+                cudaFlushGPUDirectRDMAWritesTargetCurrentDevice,
+                cudaFlushGPUDirectRDMAWritesToOwner);
+        } else {
+            rc = cudaErrorNotSupported;
+        }
+        return rc == cudaSuccess ? ErrorCode::OK : ErrorCode::NOT_SUPPORTED;
+#else
+        return ErrorCode::NOT_SUPPORTED;
+#endif
+    }
+
+    tl::expected<std::shared_ptr<DirectFile>, ErrorCode> Open(
+        const BucketReadPlan &source) {
+        auto &path = runtime_->datapath();
+        auto cached = files_.find(source.path);
+        if (cached != files_.end() && cached->second->Matches(source))
+            return cached->second;
+        if (cached == files_.end() &&
+            files_.size() >= runtime_->device_info().max_open_files) {
+            cached = std::find_if(files_.begin(), files_.end(),
+                                  [](const auto &entry) {
+                                      return entry.second.use_count() == 1;
+                                  });
+            if (cached == files_.end())
+                return tl::unexpected(ErrorCode::OBJECT_REPLICA_BUSY);
+        }
+        if (cached != files_.end()) {
+            if (cached->second.use_count() != 1)
+                return tl::unexpected(ErrorCode::OBJECT_REPLICA_BUSY);
+            auto rc = path.close_file(cached->second->handle);
+            if (!rc.ok()) return tl::unexpected(Translate(rc));
+            files_.erase(cached);
+        }
+        auto file = std::make_shared<DirectFile>();
+        file->bucket = source.guard.get();
+        std::error_code ec;
+        auto relative = fs::relative(source.path, root_, ec);
+        if (ec || relative.empty() || *relative.begin() == ".." ||
+            stat(source.path.c_str(), &file->identity) != 0 ||
+            file->identity.st_size < source.guard.get()->data_size)
+            return tl::unexpected(ErrorCode::INVALID_REPLICA);
+        auto opened =
+            path.open_file({relative.string(), tx::FileOpenMode::EXISTING_ONLY,
+                            static_cast<uint64_t>(file->identity.st_size)});
+        if (!opened.ok()) return tl::unexpected(Translate(opened.status()));
+        file->handle = opened.value();
+        if (!file->Matches(source)) {
+            path.close_file(file->handle);
+            return tl::unexpected(ErrorCode::INVALID_REPLICA);
+        }
+        files_[source.path] = file;
+        return file;
+    }
+
     std::unique_ptr<tx::Runtime> runtime_;
     fs::path root_;
     std::mutex mutex_;
     std::map<uintptr_t, Registration> memory_;
+    uint64_t generation_ = 0;
+    std::map<std::string, std::shared_ptr<DirectFile>> files_;
+    std::map<uintptr_t, uintptr_t> active_;
+    std::shared_ptr<Executor> retained_;
+    std::vector<std::shared_ptr<BucketReadPlan>> retained_sources_;
+    bool closed_ = false;
 };
 }  // namespace
 #endif

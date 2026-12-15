@@ -130,6 +130,12 @@ class RealClient : public PyClient {
 
     int unregister_buffer(void *buffer);
 
+    GetPlan PlanGetBatches(const std::vector<std::string> &keys,
+                           const std::vector<std::vector<void *>> &buffers,
+                           const std::vector<std::vector<size_t>> &sizes);
+    std::vector<int> GetPlannedBatch(const std::shared_ptr<GetBatch> &batch,
+                                     const std::vector<uint32_t> &qps = {});
+
     struct WritableBufferRegion {
         void *base{nullptr};
         size_t size{0};
@@ -1356,6 +1362,8 @@ class RealClient : public PyClient {
     std::unique_ptr<class EmbeddedMaster> embedded_master_;
     std::shared_ptr<TuttiXferExecutor> executor_;
     std::shared_mutex direct_io_mutex_;
+    std::mutex plans_mutex_;
+    std::vector<std::weak_ptr<GetBatch>> plans_;
 
     struct SessionRangeReadRequest {
         std::string object_key;

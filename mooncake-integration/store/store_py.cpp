@@ -2265,6 +2265,12 @@ PYBIND11_MODULE(_store, m) {
         .def_readwrite("file_path", &DiskDescriptor::file_path)
         .def_readwrite("object_size", &DiskDescriptor::object_size);
 
+    py::class_<GetBatch, std::shared_ptr<GetBatch>>(m, "GetBatch")
+        .def_property_readonly("indices", &GetBatch::Indices);
+    py::class_<GetPlan>(m, "GetPlan")
+        .def_readonly("batches", &GetPlan::batches)
+        .def_readonly("errors", &GetPlan::errors);
+
     py::class_<LocalDiskDescriptor>(m, "LocalDiskDescriptor")
         .def_readonly("client_id", &LocalDiskDescriptor::client_id)
         .def_readonly("object_size", &LocalDiskDescriptor::object_size)
@@ -2524,11 +2530,16 @@ PYBIND11_MODULE(_store, m) {
                     config[key] = value;
                 }
 
+                const auto value = [&config_dict](const char *key,
+                                                  const char *fallback) {
+                    return config_dict.contains(key)
+                               ? py::str(config_dict[key]).cast<std::string>()
+                               : std::string(fallback);
+                };
                 return self.setup_client(
-                    config["kv_transfer_mode"],
-                    config["tutti_xfer_config_path"],
-                    config.try_emplace("tutti_xfer_initiator", "cpu")
-                        .first->second,
+                    value("kv_transfer_mode", ""),
+                    value("tutti_xfer_config_path", ""),
+                    value("tutti_xfer_initiator", "cpu"),
                     [&](RealClient &client) {
                         return client.setup_internal(config);
                     });
@@ -3328,14 +3339,55 @@ PYBIND11_MODULE(_store, m) {
             "multiple "
             "keys")
         .def(
+            "plan_get_batches",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &keys,
+               const std::vector<std::vector<uintptr_t>> &addrs,
+               const std::vector<std::vector<size_t>> &sizes,
+               const py::object &src_offsets) {
+                auto client = self.real_client_;
+                if (!client || !src_offsets.is_none()) {
+                    GetPlan plan;
+                    for (size_t i = 0; i < keys.size(); ++i)
+                        plan.errors[i] =
+                            static_cast<int>(ErrorCode::NOT_SUPPORTED);
+                    return plan;
+                }
+                py::gil_scoped_release release;
+                return client->PlanGetBatches(keys, CastAddrs2Ptrs(addrs),
+                                              sizes);
+            },
+            py::arg("keys"), py::arg("addrs"), py::arg("sizes"),
+            py::arg("src_offsets") = py::none())
+        .def(
+            "batch_get_into_multi_buffers",
+            [](MooncakeStorePyWrapper &self,
+               const std::shared_ptr<GetBatch> &batch,
+               const std::vector<uint32_t> &qps) {
+                auto client = self.real_client_;
+                if (!client)
+                    return std::vector<int>(
+                        batch->Indices().size(),
+                        static_cast<int>(ErrorCode::INVALID_PARAMS));
+                py::gil_scoped_release release;
+                return client->GetPlannedBatch(batch, qps);
+            },
+            py::arg("batch").none(false),
+            py::arg("allowed_qps") = std::vector<uint32_t>{})
+        .def(
             "batch_get_into_multi_buffers",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys,
                const std::vector<std::vector<uintptr_t>> &all_buffer_ptrs,
                const std::vector<std::vector<size_t>> &all_sizes,
                bool prefer_alloc_in_same_node = false) {
+                auto store = self.store_;
+                if (!store)
+                    return std::vector<int>(
+                        keys.size(),
+                        static_cast<int>(ErrorCode::INVALID_PARAMS));
                 py::gil_scoped_release release;
-                return self.store_->batch_get_into_multi_buffers(
+                return store->batch_get_into_multi_buffers(
                     keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes,
                     prefer_alloc_in_same_node);
             },

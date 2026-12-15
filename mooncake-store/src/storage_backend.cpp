@@ -1822,6 +1822,38 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoadSpans(
     return ReadBucketValues(spans, false);
 }
 
+tl::expected<std::shared_ptr<BucketReadPlan>, ErrorCode>
+BucketStorageBackend::AcquireReadPlan(const std::string& storage_key,
+                                      uint64_t expected_size) {
+    SharedMutexLocker lock(&mutex_, shared_lock);
+    auto object = object_bucket_map_.find(storage_key);
+    if (object == object_bucket_map_.end())
+        return tl::unexpected(ErrorCode::INVALID_KEY);
+    const auto& meta = object->second;
+    auto bucket = buckets_.find(meta.bucket_id);
+    if (bucket == buckets_.end())
+        return tl::unexpected(ErrorCode::BUCKET_NOT_FOUND);
+    const auto& generation = bucket->second;
+    const auto end = generation->data_size;
+    if (meta.offset < 0 || meta.key_size < 0 || meta.data_size <= 0 ||
+        static_cast<uint64_t>(meta.key_size) != storage_key.size() ||
+        static_cast<uint64_t>(meta.data_size) != expected_size ||
+        meta.offset > end || meta.key_size > end - meta.offset ||
+        meta.data_size > end - meta.offset - meta.key_size) {
+        return tl::unexpected(ErrorCode::INVALID_REPLICA);
+    }
+    auto path = GetBucketDataPath(meta.bucket_id);
+    if (!path) return tl::unexpected(path.error());
+    if (bucket_backend_config_.eviction_policy == BucketEvictionPolicy::LRU) {
+        generation->last_access_ns_.store(
+            std::chrono::steady_clock::now().time_since_epoch().count(),
+            std::memory_order_relaxed);
+    }
+    return std::make_shared<BucketReadPlan>(BucketReadPlan{
+        std::move(*path), static_cast<uint64_t>(meta.offset + meta.key_size),
+        expected_size, BucketReadGuard(generation)});
+}
+
 tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
     std::unordered_map<std::string, StorageValueSpan>& spans,
     bool require_exact_size) {
@@ -2830,6 +2862,7 @@ void BucketStorageBackend::RollbackCommittedBucket(
         lru_index_.erase(
             {bucket_meta->last_access_ns_.load(std::memory_order_relaxed),
              bucket_id});
+        bucket_meta->retired = true;
         buckets_.erase(bucket_it);
     }
 
@@ -3120,6 +3153,7 @@ BucketStorageBackend::PrepareEviction(
         int64_t evict_id = evict_it->first;
         std::shared_ptr<BucketMetadata> evict_meta =
             std::move(evict_it->second);
+        evict_meta->retired = true;
         buckets_.erase(evict_it);
 
         int64_t evicted_size = evict_meta->meta_size;
@@ -3425,6 +3459,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::DeleteBucket(
         lru_index_.erase(
             {bucket_metadata->last_access_ns_.load(std::memory_order_relaxed),
              bucket_id});
+        bucket_metadata->retired = true;
         buckets_.erase(bucket_it);
 
         // Collect keys to remove (they reference this bucket)
