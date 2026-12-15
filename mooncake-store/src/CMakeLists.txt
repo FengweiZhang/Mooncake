@@ -737,6 +737,7 @@ target_include_directories(mooncake_store PUBLIC ${MOONCAKE_STORE_INCLUDE_DIRS})
 if(STORE_USE_TUTTI_XFER)
   target_compile_definitions(mooncake_store_client_objects
                              PRIVATE STORE_USE_TUTTI_XFER)
+  set_property(TARGET tutti_xfer PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
   target_link_libraries(mooncake_store_client_objects PRIVATE tutti_xfer)
   target_link_libraries(mooncake_store PRIVATE tutti_xfer)
 endif()
