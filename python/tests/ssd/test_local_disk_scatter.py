@@ -14,6 +14,8 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
+from zlib import crc32
 
 from mooncake.store import MooncakeDistributedStore, ReplicaStatus
 
@@ -164,14 +166,23 @@ class OffloadStore(unittest.TestCase):
         self.assertEqual(self.cuda.cudaHostAlloc(ctypes.byref(gate), 4, 2), 0)
         word = ctypes.c_uint32.from_address(gate.value)
         word.value = 0
-        timeout = threading.Timer(10, setattr, args=(word, "value", 1))
+        timed_out = threading.Event()
+
+        def release():
+            word.value = 1
+
+        def expire():
+            timed_out.set()
+            release()
+
+        timeout = threading.Timer(10, expire)
         timeout.start()
         try:
             self.assertEqual(driver.cuStreamWaitValue32_v2(stream, gate, 1, 1), 0)
-            yield
-            self.assertEqual(word.value, 0, "stream gate timed out")
+            yield release
+            self.assertFalse(timed_out.is_set(), "stream gate timed out")
         finally:
-            word.value = 1
+            release()
             timeout.cancel()
             timeout.join()
             self.assertEqual(self.cuda.cudaStreamSynchronize(stream), 0)
@@ -418,24 +429,82 @@ class LocalDiskScatter(OffloadStore):
             self.assertEqual(self.store.unregister_buffer(base), 0)
 
 
+class LayerLoad:
+    """One layer in a two-slot prefetch window, driven by one receiver."""
+
+    def __init__(self, batches, sizes):
+        self.pending = list(batches)
+        self.inflight = []
+        self.expected = [sum(row) for row in sizes]
+        self.results = [None] * len(sizes)
+        self.ready = threading.Event()
+        self.computed = threading.Event()
+        self.saved = threading.Event()
+
+    def advance(self, submit, query, previous=None):
+        if previous and not (
+            previous.ready.is_set()
+            and previous.computed.is_set()
+            and previous.saved.is_set()
+        ):
+            return
+        while self.pending:
+            batch = self.pending[0]
+            try:
+                handle = submit(batch)
+            except BlockingIOError:
+                break  # Poll other handles before retrying this exact batch.
+            self.pending.pop(0)
+            if isinstance(handle, int):
+                for index in batch.indices:
+                    self.results[index] = handle
+            else:
+                self.inflight.append((batch, handle))
+        remaining = []
+        for batch, handle in self.inflight:
+            values = query(handle)
+            if values is None:
+                remaining.append((batch, handle))
+                continue
+            for index, value in zip(batch.indices, values, strict=True):
+                self.results[index] = value
+        self.inflight = remaining
+        if not self.pending and not self.inflight and self.results == self.expected:
+            self.ready.set()
+
+
 class LayerwiseScatter(OffloadStore):
     # Ascend PP=1 block keys contain a stack of four K/V pairs. The physical
     # block order differs from the key order, with one guard page per slice.
     block_ids = (2, 0, 3, 1)
     layers = range(4)
 
-    def setup_layers(self, gpu):
-        self.base = self.setup_direct(use_dict=True, gpu=gpu)
+    def setup_layers(self, initiator):
+        if initiator == "host":
+            self.assertEqual(self.store.setup(self.config), 0)
+            self.host = ctypes.create_string_buffer(GUARD, len(GUARD))
+            self.base = ctypes.addressof(self.host)
+            self.assertEqual(self.store.register_buffer(self.base, len(GUARD)), 0)
+            self.addCleanup(self.store.unregister_buffer, self.base)
+        else:
+            self.base = self.setup_direct(use_dict=True, gpu=initiator == "gpu")
         self.keys = [f"model@{uuid.uuid4().hex}@0" for _ in self.block_ids]
         self.values = [
             b"".join(bytes([8 * i + j]) * PAGE for j in range(8))
             for i in range(len(self.keys))
         ]
-        self.offload(self.values)
-        self.assertEqual(
-            self.cuda.cudaMemset(ctypes.c_void_p(self.base), 0xA5, len(GUARD)), 0
-        )
-        self.assertEqual(self.cuda.cudaDeviceSynchronize(), 0)
+        segments = self.offload(self.values)
+        if initiator == "host":
+            self.assertEqual(self.store.unmount_and_free_segment(segments), 0)
+            replicas = self.store.batch_get_replica_desc(self.keys)
+            for key in self.keys:
+                (replica,) = replicas[key]
+                self.assertTrue(replica.is_local_disk_replica())
+        else:
+            self.assertEqual(
+                self.cuda.cudaMemset(ctypes.c_void_p(self.base), 0xA5, len(GUARD)), 0
+            )
+            self.assertEqual(self.cuda.cudaDeviceSynchronize(), 0)
         self.assertEqual(self.store.batch_get_session_start(self.keys), [0] * 4)
 
     def layer_args(self, layer):
@@ -456,16 +525,17 @@ class LayerwiseScatter(OffloadStore):
                 data[start : start + PAGE] = value[offset : offset + PAGE]
         return data
 
-    def read_hbm(self):
-        data = ctypes.create_string_buffer(len(GUARD))
+    def read_hbm(self, offset=0, length=len(GUARD)):
+        data = ctypes.create_string_buffer(length)
         self.assertEqual(
-            self.cuda.cudaMemcpy(data, ctypes.c_void_p(self.base), len(GUARD), 2), 0
+            self.cuda.cudaMemcpy(data, ctypes.c_void_p(self.base + offset), length, 2),
+            0,
         )
         return data.raw
 
     @unittest.skipUnless(XFER_CONFIG, "needs a reserved GPU and CPU QPs")
     def test_cpu_ranges(self):
-        self.setup_layers(gpu=False)
+        self.setup_layers("cpu")
         plan = self.store.plan_get_batches
         get = self.store.batch_get_into_multi_buffer_ranges
         self.assertEqual(get(*self.layer_args(0)), [-10] * 4)
@@ -487,7 +557,7 @@ class LayerwiseScatter(OffloadStore):
 
     @unittest.skipUnless(GPU_XFER_CONFIG, "needs a reserved GPU and GPU QPs")
     def test_gpu_layers(self):
-        self.setup_layers(gpu=True)
+        self.setup_layers("gpu")
         stream = self.stream()
         submit = self.store.submit_batch_get_into_multi_buffer_ranges
         expected = bytearray(GUARD)
@@ -503,9 +573,176 @@ class LayerwiseScatter(OffloadStore):
             self.assertEqual(self.read_hbm(), expected)
         self.assertEqual(self.store.batch_get_session_end(self.keys), 0)
 
+    def exercise_prefetch(self, plan, submit, query, release_load, snapshot):
+        batches = [plan(layer) for layer in self.layers]
+        loads = [LayerLoad(batches[i], self.layer_args(i)[2]) for i in self.layers]
+        first, second, third, fourth = loads
+        computing = threading.Event()
+        finish_compute = threading.Event()
+        finish_save = threading.Event()
+        delayed_batch = batches[1][1]
+
+        def receive(layer, batch):
+            # Hold one independent batch until computation actually starts.
+            if layer == 1 and batch.indices == [2, 3]:
+                self.assertIs(batch, delayed_batch)
+                if not computing.is_set():
+                    raise BlockingIOError
+            return submit(layer, batch)
+
+        def pump_until(done):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                for layer, load in enumerate(loads):
+                    if load.ready.is_set():
+                        continue
+                    previous = loads[layer - 2] if layer >= 2 else None
+                    load.advance(lambda batch: receive(layer, batch), query, previous)
+                    if not load.pending and not load.inflight:
+                        self.assertEqual(load.results, load.expected, f"layer {layer}")
+                if done():
+                    return
+                time.sleep(0.001)
+            self.fail(f"prefetch stalled: {[load.results for load in loads]}")
+
+        def consume(layer):
+            load = loads[layer]
+            self.assertTrue(load.ready.wait(5), f"layer {layer} not ready")
+            expected = self.expected_slot(layer)
+            actual = snapshot(layer)
+            self.assertEqual(actual, expected)
+            checksum = crc32(actual)
+            if layer == 0:
+                computing.set()
+                # Keep consuming this layer while the receiver loads layer 1.
+                deadline = time.monotonic() + 5
+                while not finish_compute.is_set():
+                    self.assertLess(time.monotonic(), deadline)
+                    self.assertEqual(crc32(actual), checksum)
+            load.computed.set()
+            if layer == 0:
+                self.assertTrue(finish_save.wait(5))
+            saved = snapshot(layer)
+            self.assertEqual(crc32(saved), checksum)
+            self.assertEqual(saved, expected)
+            load.saved.set()
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            consumer = worker.submit(consume, 0)
+            try:
+                pump_until(lambda: first.results[0] == second.results[0] == 2 * PAGE)
+                self.assertEqual(first.results, [2 * PAGE] * 2 + [None, None])
+                self.assertEqual(second.pending, [delayed_batch])
+                self.assertFalse(first.ready.is_set())
+                self.assertFalse(computing.is_set())
+                self.assertEqual(len(third.pending), 2)
+                release_load()
+                pump_until(second.ready.is_set)
+                self.assertTrue(computing.is_set())
+                self.assertFalse(first.computed.is_set())
+                self.assertEqual(len(third.pending), 2)
+                finish_compute.set()
+                self.assertTrue(first.computed.wait(5))
+                third.advance(
+                    lambda batch: self.fail("reuse before save"), query, first
+                )
+                self.assertFalse(first.saved.is_set())
+                self.assertEqual(len(third.pending), 2)
+                finish_save.set()
+                consumer.result(timeout=5)
+                pump_until(third.ready.is_set)
+                self.assertEqual(len(fourth.pending), 2)
+                consume(1)
+                pump_until(fourth.ready.is_set)
+                consume(2)
+                consume(3)
+            finally:
+                finish_compute.set()
+                finish_save.set()
+                release_load()
+        # Close one key after planning. Drain both batches and keep the failed
+        # layer unavailable, including its otherwise valid blocks.
+        failed = LayerLoad(plan(0), self.layer_args(0)[2])
+        self.assertEqual(self.store.batch_get_session_end(self.keys[1:2]), 0)
+        deadline = time.monotonic() + 5
+        while failed.pending or failed.inflight:
+            self.assertLess(time.monotonic(), deadline)
+            failed.advance(lambda batch: submit(0, batch), query)
+            time.sleep(0.001)
+        self.assertEqual(failed.results, [2 * PAGE, -600, 2 * PAGE, 2 * PAGE])
+        self.assertFalse(failed.ready.is_set())
+        expected = self.expected_slot(0)
+        for kv in (0, 1):
+            offset = (8 * kv + 2 * self.block_ids[1]) * PAGE
+            expected[offset : offset + PAGE] = self.expected_slot(2)[
+                offset : offset + PAGE
+            ]
+        self.assertEqual(snapshot(0), expected)
+        self.assertEqual(snapshot(1), self.expected_slot(3))
+        self.assertEqual(self.store.batch_get_session_end(self.keys), 0)
+
+    def test_host_prefetch(self):
+        # Exercise the same ordering with ordinary LOCAL_DISK reads into DRAM.
+        self.setup_layers("host")
+        gate = threading.Event()
+
+        def plan(layer):
+            return [SimpleNamespace(indices=[i, i + 1]) for i in (0, 2)]
+
+        def read(layer, batch):
+            if layer == 0 and batch.indices == [2, 3]:
+                self.assertTrue(gate.wait(5))
+            args = [[rows[i] for i in batch.indices] for rows in self.layer_args(layer)]
+            return self.store.batch_get_into_multi_buffer_ranges(*args)
+
+        def snapshot(layer):
+            offset = layer % 2 * 16 * PAGE
+            return ctypes.string_at(self.base + offset, 16 * PAGE)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.exercise_prefetch(
+                plan,
+                lambda layer, batch: pool.submit(read, layer, batch),
+                lambda f: f.result() if f.done() else None,
+                gate.set,
+                snapshot,
+            )
+
+    @unittest.skipUnless(GPU_XFER_CONFIG, "needs a reserved GPU and GPU QPs")
+    def test_gpu_prefetch(self):
+        self.setup_layers("gpu")
+        streams = [self.stream(), self.stream()]
+        submit = self.store.submit_batch_get_into_multi_buffer_ranges
+
+        def plan(layer):
+            result = self.store.plan_get_batches(*self.layer_args(layer))
+            self.assertFalse(result.errors)
+            self.assertEqual([b.indices for b in result.batches], [[0, 1], [2, 3]])
+            return result.batches
+
+        # Warm up CUDA modules before blocking one stream.
+        warmup = plan(0)[0]
+        self.assertEqual(
+            self.wait_for_gpu_batch(submit(warmup, streams[0].value)), [2 * PAGE] * 2
+        )
+
+        def launch(layer, batch):
+            delayed = layer == 0 and batch.indices == [2, 3]
+            stream = streams[1] if delayed else streams[0]
+            return submit(batch, stream=stream.value, allowed_qps=[0])
+
+        def snapshot(layer):
+            return self.read_hbm(layer % 2 * 16 * PAGE, 16 * PAGE)
+
+        with self.gate(streams[1]) as release:
+            self.exercise_prefetch(
+                plan, launch, self.store.query_batch_get, release, snapshot
+            )
+        self.assertEqual(self.store.unregister_buffer(self.base), 0)
+
     @unittest.skipUnless(GPU_XFER_CONFIG, "needs a reserved GPU and GPU QPs")
     def test_range_lifecycle(self):
-        self.setup_layers(gpu=True)
+        self.setup_layers("gpu")
         stream = self.stream()
         start = self.store.batch_get_session_start
         end = self.store.batch_get_session_end
@@ -558,7 +795,7 @@ class LayerwiseScatter(OffloadStore):
         "needs the master's lease TTL",
     )
     def test_range_lease_expiry(self):
-        self.setup_layers(gpu=True)
+        self.setup_layers("gpu")
         stream = self.stream()
         plan = self.store.plan_get_batches
         submit = self.store.submit_batch_get_into_multi_buffer_ranges
