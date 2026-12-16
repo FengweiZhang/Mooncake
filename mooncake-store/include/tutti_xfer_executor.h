@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 #include <ylt/util/tl/expected.hpp>
 
@@ -30,11 +31,17 @@ struct DirectSlice {
     uint64_t generation;
 };
 
-struct DirectRead {
-    std::shared_ptr<BucketReadPlan> source;
+struct DirectSource {
+    std::string key;
+    std::shared_ptr<BucketReadPlan> bucket;
     std::chrono::steady_clock::time_point deadline;
     std::shared_ptr<DirectFile> file;
+};
+
+struct DirectRead {
+    std::shared_ptr<DirectSource> source;
     std::vector<DirectSlice> slices;
+    size_t length = 0;
 };
 
 class GetBatch {
@@ -47,6 +54,9 @@ class GetBatch {
     std::atomic<bool> submitted_{false};
     std::vector<size_t> indices_;
     std::vector<DirectRead> reads_;
+    // Only range plans have sessions. End can release an unsubmitted plan's
+    // bucket guard immediately. Admission upgrades each live generation.
+    std::vector<std::weak_ptr<DirectSource>> sessions_;
 };
 
 struct GetPlan {
@@ -62,6 +72,7 @@ struct GetBatchHandle {
     std::mutex mutex_;
     std::vector<size_t> indices_;
     std::vector<int> results_;
+    std::vector<std::weak_ptr<DirectSource>> sessions_;
 };
 
 using GetSubmission = tl::expected<std::shared_ptr<GetBatchHandle>, ErrorCode>;
@@ -77,10 +88,11 @@ class TuttiXferExecutor {
     virtual tl::expected<void, ErrorCode> Register(void *base, size_t size) = 0;
     virtual tl::expected<void, ErrorCode> Unregister(void *base) = 0;
     virtual size_t CommandBytes() const = 0;
-    virtual ErrorCode CheckSource(DirectRead &read) = 0;
+    virtual ErrorCode CheckSource(DirectSource &source) = 0;
     virtual size_t MaxContexts() const = 0;
     virtual ErrorCode Map(DirectRead &read, const std::vector<void *> &buffers,
-                          const std::vector<size_t> &sizes) = 0;
+                          const std::vector<size_t> &sizes,
+                          const std::vector<size_t> *offsets) = 0;
     // Only an unstarted request may return BUSY and retain its plan for retry.
     virtual tl::expected<std::shared_ptr<TuttiXferRequest>, ErrorCode> Submit(
         const std::vector<DirectRead> &reads, const std::vector<uint32_t> &qps,

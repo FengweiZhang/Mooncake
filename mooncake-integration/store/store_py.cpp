@@ -2290,6 +2290,31 @@ PYBIND11_MODULE(_store, m) {
         }
         return py::int_(static_cast<int>(result.error()));
     };
+    auto get_planned = [](MooncakeStorePyWrapper &self,
+                          const std::shared_ptr<GetBatch> &batch,
+                          const std::vector<uint32_t> &qps) {
+        auto client = self.real_client_;
+        if (!client)
+            return std::vector<int>(
+                batch->Indices().size(),
+                static_cast<int>(ErrorCode::INVALID_PARAMS));
+        py::gil_scoped_release release;
+        return client->GetPlannedBatch(batch, qps);
+    };
+    auto submit_planned = [submitted](MooncakeStorePyWrapper &self,
+                                      const std::shared_ptr<GetBatch> &batch,
+                                      uintptr_t stream,
+                                      const std::vector<uint32_t> &qps) {
+        auto client = self.real_client_;
+        if (!client)
+            return submitted(tl::unexpected(ErrorCode::INVALID_PARAMS));
+        GetSubmission result;
+        {
+            py::gil_scoped_release release;
+            result = client->SubmitPlannedBatch(batch, stream, qps);
+        }
+        return submitted(std::move(result));
+    };
     py::class_<GetPlan>(m, "GetPlan")
         .def_readonly("batches", &GetPlan::batches)
         .def_readonly("errors", &GetPlan::errors);
@@ -3376,9 +3401,10 @@ PYBIND11_MODULE(_store, m) {
                const std::vector<std::string> &keys,
                const std::vector<std::vector<uintptr_t>> &addrs,
                const std::vector<std::vector<size_t>> &sizes,
-               const py::object &src_offsets) {
+               const std::optional<std::vector<std::vector<size_t>>>
+                   &src_offsets) {
                 auto client = self.real_client_;
-                if (!client || !src_offsets.is_none()) {
+                if (!client) {
                     GetPlan plan;
                     for (size_t i = 0; i < keys.size(); ++i)
                         plan.errors[i] =
@@ -3386,26 +3412,15 @@ PYBIND11_MODULE(_store, m) {
                     return plan;
                 }
                 py::gil_scoped_release release;
-                return client->PlanGetBatches(keys, CastAddrs2Ptrs(addrs),
-                                              sizes);
+                return client->PlanGetBatches(
+                    keys, CastAddrs2Ptrs(addrs), sizes,
+                    src_offsets ? &*src_offsets : nullptr);
             },
             py::arg("keys"), py::arg("addrs"), py::arg("sizes"),
             py::arg("src_offsets") = py::none())
-        .def(
-            "batch_get_into_multi_buffers",
-            [](MooncakeStorePyWrapper &self,
-               const std::shared_ptr<GetBatch> &batch,
-               const std::vector<uint32_t> &qps) {
-                auto client = self.real_client_;
-                if (!client)
-                    return std::vector<int>(
-                        batch->Indices().size(),
-                        static_cast<int>(ErrorCode::INVALID_PARAMS));
-                py::gil_scoped_release release;
-                return client->GetPlannedBatch(batch, qps);
-            },
-            py::arg("batch").none(false),
-            py::arg("allowed_qps") = std::vector<uint32_t>{})
+        .def("batch_get_into_multi_buffers", get_planned,
+             py::arg("batch").none(false),
+             py::arg("allowed_qps") = std::vector<uint32_t>{})
         .def(
             "batch_get_into_multi_buffers",
             [](MooncakeStorePyWrapper &self,
@@ -3428,23 +3443,9 @@ PYBIND11_MODULE(_store, m) {
             "Get object data directly into multiple pre-allocated buffers for "
             "multiple "
             "keys")
-        .def(
-            "submit_batch_get_into_multi_buffers",
-            [submitted](MooncakeStorePyWrapper &self,
-                        const std::shared_ptr<GetBatch> &batch,
-                        uintptr_t stream, const std::vector<uint32_t> &qps) {
-                auto client = self.real_client_;
-                if (!client)
-                    return submitted(tl::unexpected(ErrorCode::INVALID_PARAMS));
-                GetSubmission result;
-                {
-                    py::gil_scoped_release release;
-                    result = client->SubmitPlannedBatch(batch, stream, qps);
-                }
-                return submitted(std::move(result));
-            },
-            py::arg("batch").none(false), py::arg("stream"),
-            py::arg("allowed_qps") = std::vector<uint32_t>{})
+        .def("submit_batch_get_into_multi_buffers", submit_planned,
+             py::arg("batch").none(false), py::arg("stream"),
+             py::arg("allowed_qps") = std::vector<uint32_t>{})
         .def(
             "submit_batch_get_into_multi_buffers",
             [submitted](MooncakeStorePyWrapper &self,
@@ -3482,15 +3483,19 @@ PYBIND11_MODULE(_store, m) {
             "batch_get_session_start",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys) {
-                if (!self.is_client_initialized()) {
+                auto store = self.store_;
+                if (!store) {
                     LOG(ERROR) << "Client is not initialized";
                     return std::vector<int>{};
                 }
                 py::gil_scoped_release release;
-                return self.store_->batch_get_session_start(keys);
+                return store->batch_get_session_start(keys);
             },
             py::arg("keys"),
             "Start a get session: query replicas once and cache them")
+        .def("batch_get_into_multi_buffer_ranges", get_planned,
+             py::arg("batch").none(false),
+             py::arg("allowed_qps") = std::vector<uint32_t>{})
         .def(
             "batch_get_into_multi_buffer_ranges",
             [](MooncakeStorePyWrapper &self,
@@ -3498,28 +3503,56 @@ PYBIND11_MODULE(_store, m) {
                const std::vector<std::vector<uintptr_t>> &all_buffer_ptrs,
                const std::vector<std::vector<size_t>> &all_sizes,
                const std::vector<std::vector<size_t>> &all_src_offsets) {
-                if (!self.is_client_initialized()) {
+                auto store = self.store_;
+                if (!store) {
                     LOG(ERROR) << "Client is not initialized";
                     return std::vector<int>{};
                 }
                 py::gil_scoped_release release;
-                return self.store_->batch_get_into_multi_buffer_ranges(
+                return store->batch_get_into_multi_buffer_ranges(
                     keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes,
                     all_src_offsets);
             },
             py::arg("keys"), py::arg("all_buffer_ptrs"), py::arg("all_sizes"),
             py::arg("all_src_offsets"),
             "Ranged get into multiple buffers using a get session")
+        .def("submit_batch_get_into_multi_buffer_ranges", submit_planned,
+             py::arg("batch").none(false), py::arg("stream"),
+             py::arg("allowed_qps") = std::vector<uint32_t>{})
+        .def(
+            "submit_batch_get_into_multi_buffer_ranges",
+            [submitted](MooncakeStorePyWrapper &self,
+                        const std::vector<std::string> &keys,
+                        const std::vector<std::vector<uintptr_t>> &addrs,
+                        const std::vector<std::vector<size_t>> &sizes,
+                        const std::vector<std::vector<size_t>> &src_offsets,
+                        uintptr_t stream, const std::vector<uint32_t> &qps) {
+                auto client = self.real_client_;
+                if (!client)
+                    return submitted(tl::unexpected(ErrorCode::INVALID_PARAMS));
+                GetSubmission result;
+                {
+                    py::gil_scoped_release release;
+                    result = client->SubmitBatchGet(keys, CastAddrs2Ptrs(addrs),
+                                                    sizes, stream, qps,
+                                                    &src_offsets);
+                }
+                return submitted(std::move(result));
+            },
+            py::arg("keys"), py::arg("addrs"), py::arg("sizes"),
+            py::arg("src_offsets"), py::arg("stream"),
+            py::arg("allowed_qps") = std::vector<uint32_t>{})
         .def(
             "batch_get_session_end",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys) {
-                if (!self.is_client_initialized()) {
+                auto store = self.store_;
+                if (!store) {
                     LOG(ERROR) << "Client is not initialized";
                     return -1;
                 }
                 py::gil_scoped_release release;
-                return self.store_->batch_get_session_end(keys);
+                return store->batch_get_session_end(keys);
             },
             py::arg("keys"),
             "End a get session and drop cached replica metadata")

@@ -2,34 +2,40 @@
 #include "file_storage.h"
 
 namespace mooncake {
-namespace {
-tl::expected<DirectRead, ErrorCode> Resolve(const QueryResult &query,
-                                            Client &client,
-                                            FileStorage &storage,
-                                            const std::string &endpoint,
-                                            const std::string &key,
-                                            bool require_lease = true) {
-    if (require_lease && query.IsLeaseExpired())
+
+tl::expected<std::shared_ptr<DirectSource>, ErrorCode>
+RealClient::ResolveDirectSource(
+    const tl::expected<QueryResult, ErrorCode> &query, const std::string &key,
+    bool require_lease) {
+    if (!query) return tl::unexpected(query.error());
+    if (require_lease && query->IsLeaseExpired())
         return tl::unexpected(ErrorCode::LEASE_EXPIRED);
-    if (query.object_checksum) return tl::unexpected(ErrorCode::NOT_SUPPORTED);
-    for (const auto &replica : query.replicas) {
+    if (query->object_checksum) return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    for (const auto &replica : query->replicas) {
         if (!replica.is_local_disk_replica() ||
             replica.status != ReplicaStatus::COMPLETE)
             continue;
         const auto &disk = replica.get_local_disk_descriptor();
-        if (disk.client_id != client.getClientId() ||
-            disk.transport_endpoint != endpoint)
+        if (disk.client_id != client_->getClientId() ||
+            disk.transport_endpoint != local_rpc_addr)
             continue;
         if (disk.object_size > INT_MAX)
             return tl::unexpected(ErrorCode::BUFFER_OVERFLOW);
-        TenantId tenant(query.resolved_tenant_id.value_or(client.tenant_id()));
-        auto source = storage.AcquireReadPlan(tenant, key, disk.object_size);
-        if (!source) return tl::unexpected(source.error());
-        return DirectRead{std::move(*source), query.lease_timeout, {}, {}};
+        TenantId tenant(
+            query->resolved_tenant_id.value_or(client_->tenant_id()));
+        auto bucket =
+            file_storage_->AcquireReadPlan(tenant, key, disk.object_size);
+        if (!bucket) return tl::unexpected(bucket.error());
+        auto source = std::make_shared<DirectSource>(
+            DirectSource{key, std::move(*bucket), query->lease_timeout, {}});
+        auto status = executor_->CheckSource(*source);
+        if (status != ErrorCode::OK) return tl::unexpected(status);
+        return source;
     }
     return tl::unexpected(ErrorCode::INVALID_REPLICA);
 }
 
+namespace {
 // Claim only the effective bytes. Roll back a rejected item's earlier slices.
 bool Claim(const std::vector<DirectSlice> &slices,
            std::map<uintptr_t, uintptr_t> &ranges) {
@@ -65,9 +71,38 @@ std::vector<int> RealClient::BatchLocalDiskStatus(
             if (queries[i].error() != ErrorCode::OBJECT_NOT_FOUND)
                 results[i] = static_cast<int>(queries[i].error());
         } else {
-            auto read = Resolve(*queries[i], *client_, *file_storage_,
-                                local_rpc_addr, keys[i], grant_lease);
-            results[i] = read && executor_->CheckSource(*read) == ErrorCode::OK;
+            results[i] = ResolveDirectSource(queries[i], keys[i], grant_lease)
+                             .has_value();
+        }
+    }
+    return results;
+}
+
+std::vector<int> RealClient::StartDirectSessions(
+    const std::vector<std::string> &keys) {
+    std::shared_lock direct_lock(direct_io_mutex_);
+    std::vector<int> results(keys.size(),
+                             static_cast<int>(ErrorCode::INVALID_PARAMS));
+    if (keys.empty() || closed_ || !client_ || !file_storage_) return results;
+    const auto queries = client_->BatchQuery(keys);
+    if (queries.size() != keys.size())
+        return std::vector<int>(keys.size(),
+                                static_cast<int>(ErrorCode::RPC_FAIL));
+    std::vector<tl::expected<std::shared_ptr<DirectSource>, ErrorCode>> sources;
+    sources.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i)
+        sources.push_back(ResolveDirectSource(queries[i], keys[i]));
+    std::lock_guard lock(session_mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < keys.size(); ++i) {
+        auto &source = sources[i];
+        if (source && now < (*source)->deadline) {
+            direct_get_sessions_[keys[i]] = std::move(*source);
+            results[i] = 0;
+        } else {
+            results[i] = static_cast<int>(source ? ErrorCode::LEASE_EXPIRED
+                                                 : source.error());
+            direct_get_sessions_.erase(keys[i]);
         }
     }
     return results;
@@ -76,11 +111,13 @@ std::vector<int> RealClient::BatchLocalDiskStatus(
 GetPlan RealClient::PlanGetBatches(
     const std::vector<std::string> &keys,
     const std::vector<std::vector<void *>> &buffers,
-    const std::vector<std::vector<size_t>> &sizes) {
+    const std::vector<std::vector<size_t>> &sizes,
+    const std::vector<std::vector<size_t>> *src_offsets) {
     GetPlan plan;
     std::shared_lock direct_lock(direct_io_mutex_);
     if (!executor_ || closed_ || !client_ || !file_storage_ ||
-        keys.size() != buffers.size() || keys.size() != sizes.size()) {
+        keys.size() != buffers.size() || keys.size() != sizes.size() ||
+        (src_offsets && keys.size() != src_offsets->size())) {
         const auto code =
             executor_ ? ErrorCode::INVALID_PARAMS : ErrorCode::NOT_SUPPORTED;
         for (size_t i = 0; i < keys.size(); ++i)
@@ -88,31 +125,58 @@ GetPlan RealClient::PlanGetBatches(
         return plan;
     }
     if (keys.empty()) return plan;
-    const auto queries = client_->BatchQuery(keys);
+    std::vector<std::shared_ptr<DirectSource>> sessions;
+    std::vector<tl::expected<QueryResult, ErrorCode>> queries;
+    if (src_offsets) {
+        sessions.resize(keys.size());
+        std::lock_guard lock(session_mutex_);
+        const auto now = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < keys.size(); ++i) {
+            auto it = direct_get_sessions_.find(keys[i]);
+            if (it == direct_get_sessions_.end()) {
+                plan.errors[i] = static_cast<int>(ErrorCode::INVALID_PARAMS);
+            } else if (now >= it->second->deadline) {
+                plan.errors[i] = static_cast<int>(ErrorCode::LEASE_EXPIRED);
+            } else {
+                sessions[i] = it->second;
+            }
+        }
+        for (auto [i, error] : plan.errors)
+            if (error == static_cast<int>(ErrorCode::LEASE_EXPIRED))
+                direct_get_sessions_.erase(keys[i]);
+    } else {
+        queries = client_->BatchQuery(keys);
+    }
     std::map<uintptr_t, uintptr_t> ranges;
     const size_t limit = executor_->MaxContexts();
     size_t used = 0;
     for (size_t i = 0; i < keys.size(); ++i) {
-        if (i >= queries.size() || !queries[i]) {
-            plan.errors[i] =
-                static_cast<int>(i >= queries.size() ? ErrorCode::INTERNAL_ERROR
-                                                     : queries[i].error());
-            continue;
+        DirectRead read;
+        if (src_offsets) {
+            if (!sessions[i]) continue;
+            read.source = std::move(sessions[i]);
+        } else {
+            if (i >= queries.size()) {
+                plan.errors[i] = static_cast<int>(ErrorCode::RPC_FAIL);
+                continue;
+            }
+            auto source = ResolveDirectSource(queries[i], keys[i]);
+            if (!source) {
+                plan.errors[i] = static_cast<int>(source.error());
+                continue;
+            }
+            read.source = std::move(*source);
         }
-        auto read = Resolve(*queries[i], *client_, *file_storage_,
-                            local_rpc_addr, keys[i]);
-        if (!read) {
-            plan.errors[i] = static_cast<int>(read.error());
-            continue;
-        }
-        auto status = executor_->Map(*read, buffers[i], sizes[i]);
-        const size_t count = read->slices.size();
+        auto status =
+            executor_->Map(read, buffers[i], sizes[i],
+                           src_offsets ? &(*src_offsets)[i] : nullptr);
+        const size_t count = read.slices.size();
         if (status == ErrorCode::OK && count > limit) {
             LOG(ERROR) << "Input " << i << " needs " << count
                        << " contexts, limit " << limit;
             status = ErrorCode::BUFFER_OVERFLOW;
         }
-        if (status == ErrorCode::OK && !Claim(read->slices, ranges))
+        if (status == ErrorCode::OK && !Claim(read.slices, ranges))
             status = ErrorCode::INVALID_PARAMS;
         if (status != ErrorCode::OK) {
             plan.errors[i] = static_cast<int>(status);
@@ -126,13 +190,33 @@ GetPlan RealClient::PlanGetBatches(
         }
         auto &batch = *plan.batches.back();
         batch.indices_.push_back(i);
-        batch.reads_.push_back(std::move(*read));
+        if (src_offsets) {
+            batch.sessions_.push_back(read.source);
+            read.source.reset();
+        }
+        batch.reads_.push_back(std::move(read));
         used += count;
     }
     std::lock_guard guard(plans_mutex_);
     std::erase_if(plans_, [](const auto &weak) { return weak.expired(); });
     plans_.insert(plans_.end(), plan.batches.begin(), plan.batches.end());
     return plan;
+}
+
+std::vector<int> RealClient::GetDirectBatch(size_t count, const GetPlan &plan) {
+    std::vector<int> results(count,
+                             static_cast<int>(ErrorCode::BUFFER_OVERFLOW));
+    for (const auto &[index, error] : plan.errors) results[index] = error;
+    if (plan.batches.size() > 1) {
+        LOG(ERROR) << "Use plan_get_batches to submit " << plan.batches.size()
+                   << " batches";
+    } else if (!plan.batches.empty()) {
+        const auto &batch = plan.batches.front();
+        auto values = GetPlannedBatch(batch);
+        for (size_t i = 0; i < values.size(); ++i)
+            results[batch->indices_[i]] = values[i];
+    }
+    return results;
 }
 
 std::vector<int> RealClient::GetPlannedBatch(
@@ -151,8 +235,9 @@ GetSubmission RealClient::SubmitBatchGet(
     const std::vector<std::string> &keys,
     const std::vector<std::vector<void *>> &buffers,
     const std::vector<std::vector<size_t>> &sizes, uintptr_t stream,
-    const std::vector<uint32_t> &qps) {
-    auto plan = PlanGetBatches(keys, buffers, sizes);
+    const std::vector<uint32_t> &qps,
+    const std::vector<std::vector<size_t>> *src_offsets) {
+    auto plan = PlanGetBatches(keys, buffers, sizes, src_offsets);
     std::vector<int> results(keys.size(),
                              static_cast<int>(ErrorCode::BUFFER_OVERFLOW));
     for (auto [index, error] : plan.errors) results[index] = error;
@@ -189,26 +274,41 @@ GetSubmission RealClient::SubmitGet(const std::shared_ptr<GetBatch> &batch,
     // Publish before launch. Close waits for the shared lock, even if Python
     // discards its handle or fails to allocate the wrapper.
     {
-        std::lock_guard guard(async_gets_mutex_);
+        std::lock_guard guard(session_mutex_);
+        // Pointer identity distinguishes a restarted key from the planned
+        // generation. The request keeps accepted sources alive across end.
+        for (size_t i = 0; i < batch->sessions_.size(); ++i) {
+            auto source = batch->sessions_[i].lock();
+            if (!source) continue;
+            auto current = direct_get_sessions_.find(source->key);
+            if (current != direct_get_sessions_.end() &&
+                current->second == source)
+                batch->reads_[i].source = std::move(source);
+        }
         async_gets_.insert(handle);
     }
     tl::expected<std::shared_ptr<TuttiXferRequest>, ErrorCode> request;
     try {
         request = executor_->Submit(batch->reads_, qps, stream);
     } catch (...) {
-        std::lock_guard guard(async_gets_mutex_);
+        std::lock_guard guard(session_mutex_);
         async_gets_.erase(handle);
+        batch->reads_.clear();
         throw;
     }
     if (!request) {
-        std::lock_guard guard(async_gets_mutex_);
+        std::lock_guard guard(session_mutex_);
         async_gets_.erase(handle);
-        if (request.error() == ErrorCode::OBJECT_REPLICA_BUSY)
+        if (request.error() == ErrorCode::OBJECT_REPLICA_BUSY) {
+            for (size_t i = 0; i < batch->sessions_.size(); ++i)
+                batch->reads_[i].source.reset();
             batch->submitted_ = false;
-        else
+        } else {
             batch->reads_.clear();
+        }
         return tl::unexpected(request.error());
     }
+    handle->sessions_ = std::move(batch->sessions_);
     handle->request_ = std::move(*request);
     batch->reads_.clear();
     return handle;
@@ -234,8 +334,20 @@ std::optional<std::vector<int>> RealClient::PollGet(
         for (size_t i = 0; i < values->size(); ++i)
             handle->results_[handle->indices_[i]] = (*values)[i];
     }
+    std::lock_guard guard(session_mutex_);
+    for (size_t i = 0; i < handle->sessions_.size(); ++i) {
+        const size_t index = handle->indices_.empty() ? i : handle->indices_[i];
+        if (handle->results_[index] !=
+            static_cast<int>(ErrorCode::LEASE_EXPIRED))
+            continue;
+        auto source = handle->sessions_[i].lock();
+        if (!source) continue;
+        auto current = direct_get_sessions_.find(source->key);
+        if (current != direct_get_sessions_.end() && current->second == source)
+            direct_get_sessions_.erase(current);
+    }
+    handle->sessions_.clear();
     handle->request_.reset();
-    std::lock_guard guard(async_gets_mutex_);
     async_gets_.erase(handle);
     return handle->results_;
 }
@@ -259,6 +371,10 @@ ErrorCode RealClient::CloseDirectExecutor() {
         LOG(ERROR) << "Failed to drain tutti-xfer: " << e.what();
     }
     for (const auto &handle : async_gets_) executor_->Retain(handle->request_);
+    {
+        std::lock_guard guard(session_mutex_);
+        direct_get_sessions_.clear();
+    }
     return executor_->Close();
 }
 }  // namespace mooncake

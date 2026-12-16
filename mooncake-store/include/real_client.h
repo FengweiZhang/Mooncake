@@ -133,9 +133,11 @@ class RealClient : public PyClient {
 
     std::vector<int> BatchLocalDiskStatus(const std::vector<std::string> &keys,
                                           bool grant_lease);
-    GetPlan PlanGetBatches(const std::vector<std::string> &keys,
-                           const std::vector<std::vector<void *>> &buffers,
-                           const std::vector<std::vector<size_t>> &sizes);
+    GetPlan PlanGetBatches(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &buffers,
+        const std::vector<std::vector<size_t>> &sizes,
+        const std::vector<std::vector<size_t>> *src_offsets = nullptr);
     std::vector<int> GetPlannedBatch(const std::shared_ptr<GetBatch> &batch,
                                      const std::vector<uint32_t> &qps = {});
     GetSubmission SubmitPlannedBatch(const std::shared_ptr<GetBatch> &batch,
@@ -145,7 +147,8 @@ class RealClient : public PyClient {
         const std::vector<std::string> &keys,
         const std::vector<std::vector<void *>> &buffers,
         const std::vector<std::vector<size_t>> &sizes, uintptr_t stream,
-        const std::vector<uint32_t> &qps);
+        const std::vector<uint32_t> &qps,
+        const std::vector<std::vector<size_t>> *src_offsets = nullptr);
     std::optional<std::vector<int>> QueryBatchGet(
         const std::shared_ptr<GetBatchHandle> &handle);
 
@@ -1276,6 +1279,8 @@ class RealClient : public PyClient {
     mutable std::mutex session_mutex_;
     std::condition_variable session_cv_;
     std::unordered_map<std::string, QueryResult> get_sessions_;
+    std::unordered_map<std::string, std::shared_ptr<DirectSource>>
+        direct_get_sessions_;
     std::unordered_map<std::string, PutSessionEntry> put_sessions_;
 
     void wait_session_put_idle(std::unique_lock<std::mutex> &lock,
@@ -1377,12 +1382,17 @@ class RealClient : public PyClient {
     std::shared_mutex direct_io_mutex_;
     std::mutex plans_mutex_;
     std::vector<std::weak_ptr<GetBatch>> plans_;
-    std::mutex async_gets_mutex_;
+    // Protected by session_mutex_ so admission and session end are ordered.
     std::set<std::shared_ptr<GetBatchHandle>> async_gets_;
     GetSubmission SubmitGet(const std::shared_ptr<GetBatch> &batch,
                             std::optional<uintptr_t> stream,
                             const std::vector<uint32_t> &qps,
                             std::vector<int> results = {});
+    std::vector<int> StartDirectSessions(const std::vector<std::string> &keys);
+    std::vector<int> GetDirectBatch(size_t count, const GetPlan &plan);
+    tl::expected<std::shared_ptr<DirectSource>, ErrorCode> ResolveDirectSource(
+        const tl::expected<QueryResult, ErrorCode> &query,
+        const std::string &key, bool require_lease = true);
     std::optional<std::vector<int>> PollGet(
         const std::shared_ptr<GetBatchHandle> &handle);
     ErrorCode CloseDirectExecutor();

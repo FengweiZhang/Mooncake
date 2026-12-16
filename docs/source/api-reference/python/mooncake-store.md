@@ -3170,7 +3170,7 @@ Typical flow:
 - Get: `batch_get_session_start` → `batch_get_into_multi_buffer_ranges` (per layer) → `batch_get_session_end`
 - Put: `batch_put_session_start` → `batch_put_from_multi_buffer_ranges` (per layer) → `batch_put_session_end` / `batch_put_session_revoke`
 
-Get sessions cache a filtered `QueryResult` (one complete supported replica,
+By default, get sessions cache a filtered `QueryResult` (one complete supported replica,
 plus lease). Range calls only check the cached lease locally (zero Master RPCs),
 and each request re-checks it once its transfer completes: if the cached lease
 lapsed while the read was in flight, the call returns `LEASE_EXPIRED`, the
@@ -3241,6 +3241,40 @@ def batch_get_into_multi_buffer_ranges(
 
 **Returns:**
 - `List[int]`: Bytes transferred per key (positive = success, negative = error)
+
+#### Direct SSD range reads with tutti-xfer
+
+With `kv_transfer_mode="tutti_xfer_required"`, session start selects a complete
+local SSD replica owned by this Store and pins the bucket and file generation.
+Register each CUDA allocation with `register_buffer` before planning. Each
+source offset is relative to the start of the object. Offsets, destination
+addresses and positive lengths must align to the NVMe command size.
+
+```python
+plan = store.plan_get_batches(keys, addrs, sizes, src_offsets=offsets)
+results = [None] * len(keys)
+for index, error in plan.errors.items():
+    results[index] = error
+for batch in plan.batches:
+    values = store.batch_get_into_multi_buffer_ranges(batch)  # CPU initiator
+    for index, value in zip(batch.indices, values, strict=True):
+        results[index] = value
+```
+
+For a GPU initiator, use
+`handle = store.submit_batch_get_into_multi_buffer_ranges(batch, stream=stream)`
+with a nonzero CUDA stream pointer. Poll `store.query_batch_get(handle)` until
+it returns a list. `None` means pending. A negative integer from submit signals
+a submission error. On `BlockingIOError`, poll outstanding handles to free
+capacity and retry the same batch. Both planned calls accept `allowed_qps`.
+The raw GPU overload takes `(keys, addrs, sizes, src_offsets, stream)`.
+Raw direct calls accept one batch. Use the plan for larger layers.
+
+Keep the stream and buffers alive until completion. Check that every result
+equals the sum of the requested sizes for that item before consuming a layer.
+End each successfully opened session after the last user. Ending or restarting
+a key invalidates its unsubmitted plans. In-flight reads retain their original
+lease and resources. After `LEASE_EXPIRED`, start a new session and replan.
 
 #### batch_get_session_end()
 

@@ -144,8 +144,8 @@ class Executor final : public TuttiXferExecutor,
         return runtime_->device_info().nvme_command_bytes;
     }
 
-    ErrorCode CheckSource(DirectRead &read) override {
-        const auto &source = *read.source;
+    ErrorCode CheckSource(DirectSource &read) override {
+        const auto &source = *read.bucket;
         if (source.offset % CommandBytes() || source.size % CommandBytes())
             return ErrorCode::NOT_SUPPORTED;
         std::lock_guard lock(mutex_);
@@ -157,21 +157,30 @@ class Executor final : public TuttiXferExecutor,
     }
 
     ErrorCode Map(DirectRead &read, const std::vector<void *> &buffers,
-                  const std::vector<size_t> &sizes) override {
-        if (buffers.size() != sizes.size()) return ErrorCode::INVALID_PARAMS;
-        auto status = CheckSource(read);
-        if (status != ErrorCode::OK) return status;
+                  const std::vector<size_t> &sizes,
+                  const std::vector<size_t> *offsets) override {
+        if (buffers.size() != sizes.size() ||
+            (offsets && offsets->size() != sizes.size()))
+            return ErrorCode::INVALID_PARAMS;
         const auto unit = CommandBytes();
-        const auto &source = *read.source;
+        const auto &source = *read.source->bucket;
         std::lock_guard lock(mutex_);
         if (retained_) return ErrorCode::INTERNAL_ERROR;
-        size_t left = source.size;
-        for (size_t i = 0; i < sizes.size() && left; ++i) {
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            if (!offsets && read.length == source.size) break;
             auto address = reinterpret_cast<uintptr_t>(buffers[i]);
-            size_t bytes = std::min(sizes[i], left);
-            if (!bytes || address % unit || bytes % unit ||
+            const auto offset = offsets ? (*offsets)[i] : read.length;
+            if (offset > source.size || offset % unit)
+                return ErrorCode::INVALID_PARAMS;
+            const size_t available = source.size - offset;
+            size_t bytes = offsets ? sizes[i] : std::min(sizes[i], available);
+            if (!bytes || bytes > available || bytes % unit || address % unit ||
                 sizes[i] > UINTPTR_MAX - address)
                 return ErrorCode::INVALID_PARAMS;
+            if (bytes > INT_MAX - read.length)
+                return ErrorCode::BUFFER_OVERFLOW;
+            read.length += bytes;
+            auto file_offset = source.offset + offset;
             while (bytes) {
                 auto region = FindRegion(address);
                 if (region == memory_.end())
@@ -179,15 +188,16 @@ class Executor final : public TuttiXferExecutor,
                 const auto available =
                     region->second.size - (address - region->first);
                 const auto length = std::min(bytes, available);
-                read.slices.push_back({address, length,
-                                       source.offset + source.size - left,
-                                       region->second.generation});
-                left -= length;
+                read.slices.push_back(
+                    {address, length, file_offset, region->second.generation});
+                file_offset += length;
                 bytes -= length;
                 address += length;
             }
         }
-        return left ? ErrorCode::BUFFER_OVERFLOW : ErrorCode::OK;
+        if (!offsets && read.length < source.size)
+            return ErrorCode::BUFFER_OVERFLOW;
+        return read.length ? ErrorCode::OK : ErrorCode::INVALID_PARAMS;
     }
 
     tl::expected<std::shared_ptr<TuttiXferRequest>, ErrorCode> Submit(
@@ -220,7 +230,7 @@ class Executor final : public TuttiXferExecutor,
             auto status = Append(read, contexts);
             if (status != ErrorCode::OK) contexts.resize(before);
             results.push_back(status == ErrorCode::OK
-                                  ? static_cast<int>(read.source->size)
+                                  ? static_cast<int>(read.length)
                                   : static_cast<int>(status));
         }
         if (contexts.empty()) return request;
@@ -291,7 +301,7 @@ class Executor final : public TuttiXferExecutor,
             if (status != ErrorCode::OK)
                 request.results[i] = static_cast<int>(status);
             else if (std::chrono::steady_clock::now() >=
-                     request.reads[i].deadline)
+                     request.reads[i].source->deadline)
                 request.results[i] = static_cast<int>(ErrorCode::LEASE_EXPIRED);
         }
         return std::move(request.results);
@@ -347,9 +357,10 @@ class Executor final : public TuttiXferExecutor,
 
     ErrorCode Append(const DirectRead &read,
                      std::vector<tx::IoContextDesc> &contexts) {
-        if (std::chrono::steady_clock::now() >= read.deadline)
+        if (!read.source) return ErrorCode::INVALID_PARAMS;
+        if (std::chrono::steady_clock::now() >= read.source->deadline)
             return ErrorCode::LEASE_EXPIRED;
-        if (!read.file->Matches(*read.source))
+        if (!read.source->file->Matches(*read.source->bucket))
             return ErrorCode::INVALID_REPLICA;
         for (const auto &slice : read.slices) {
             auto region = FindRegion(slice.address);
@@ -362,8 +373,8 @@ class Executor final : public TuttiXferExecutor,
                 (it != active_.begin() &&
                  std::prev(it)->second > slice.address))
                 return ErrorCode::INVALID_PARAMS;
-            contexts.push_back({read.file->handle, region->second.handle,
-                                slice.file_offset,
+            contexts.push_back({read.source->file->handle,
+                                region->second.handle, slice.file_offset,
                                 slice.address - region->first, slice.size});
         }
         return ErrorCode::OK;

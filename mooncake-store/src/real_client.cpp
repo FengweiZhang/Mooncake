@@ -7247,6 +7247,7 @@ std::vector<int> RealClient::batch_put_from_multi_buffers(
 
 std::vector<int> RealClient::batch_get_session_start(
     const std::vector<std::string> &keys) {
+    if (executor_) return StartDirectSessions(keys);
     std::vector<int> results(
         keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
     if (!client_) {
@@ -8012,6 +8013,10 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const std::vector<std::vector<size_t>> &all_src_offsets) {
+    if (executor_)
+        return GetDirectBatch(
+            keys.size(),
+            PlanGetBatches(keys, all_buffers, all_sizes, &all_src_offsets));
     std::vector<int> results(
         keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
     if (!validate_session_range_batch_arguments(keys, all_buffers, all_sizes,
@@ -8035,7 +8040,10 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
 int RealClient::batch_get_session_end(const std::vector<std::string> &keys) {
     std::lock_guard<std::mutex> lock(session_mutex_);
     for (const auto &key : keys) {
-        get_sessions_.erase(key);
+        if (executor_)
+            direct_get_sessions_.erase(key);
+        else
+            get_sessions_.erase(key);
     }
     return 0;
 }
@@ -8493,22 +8501,9 @@ std::vector<int> RealClient::batch_get_into_multi_buffers(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node) {
-    if (executor_) {
-        auto plan = PlanGetBatches(keys, all_buffers, all_sizes);
-        std::vector<int> results(keys.size(),
-                                 static_cast<int>(ErrorCode::BUFFER_OVERFLOW));
-        for (const auto &[index, error] : plan.errors) results[index] = error;
-        if (plan.batches.size() > 1) {
-            LOG(ERROR) << "Use plan_get_batches to submit "
-                       << plan.batches.size() << " batches";
-        } else if (!plan.batches.empty()) {
-            const auto &batch = plan.batches.front();
-            auto values = GetPlannedBatch(batch);
-            for (size_t i = 0; i < values.size(); ++i)
-                results[batch->indices_[i]] = values[i];
-        }
-        return results;
-    }
+    if (executor_)
+        return GetDirectBatch(keys.size(),
+                              PlanGetBatches(keys, all_buffers, all_sizes));
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<int64_t, ErrorCode>>>(
             [&]() {
